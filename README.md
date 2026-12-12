@@ -13,7 +13,7 @@ Your Discord profile shows either where you are in Leonida or your current missi
 
 ## Install
 
-1. Download the V1 release and extract it anywhere.
+1. Download the V1.1 release and extract it anywhere.
 2. Double-click `GTA6RichPresence.exe`.
 3. Open Discord, launch the game under Vodka, and play.
 

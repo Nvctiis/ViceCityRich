@@ -41,6 +41,12 @@ __declspec(dllimport) DWORD __stdcall GetModuleFileNameA(HANDLE, char *, DWORD);
 __declspec(dllimport) BOOL __stdcall CreateDirectoryA(const char *, void *);
 __declspec(dllimport) DWORD __stdcall GetLastError(void);
 __declspec(dllimport) DWORD __stdcall GetCurrentProcessId(void);
+__declspec(dllimport) HANDLE __stdcall GetCurrentProcess(void);
+__declspec(dllimport) HANDLE __stdcall GetCurrentThread(void);
+__declspec(dllimport) BOOL __stdcall SetPriorityClass(HANDLE, DWORD);
+__declspec(dllimport) BOOL __stdcall SetThreadPriority(HANDLE, int);
+#define BELOW_NORMAL_PRIORITY_CLASS 0x00004000UL
+#define THREAD_PRIORITY_BELOW_NORMAL (-1)
 __declspec(dllimport) BOOL __stdcall SetConsoleOutputCP(unsigned);
 __declspec(dllimport) HANDLE __stdcall GetStdHandle(DWORD);
 __declspec(dllimport) char *__stdcall GetCommandLineA(void);

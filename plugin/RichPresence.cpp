@@ -1,8 +1,15 @@
 // RichPresence.asi — read-only plugin for GTA VI under Vodka.
 //
-// It reads the position, character and game language through the ViceHook
-// natives, then the mission state through ViceHook's flowRun export
-// (read-only commands only: "active", "ctl", "guid").
+// Performance notes: this code runs on a game script fiber, so it is
+// kept as light as possible. The expensive flow query only runs when
+// the mission state changes (detected by reading one runner byte each
+// second) or as a slow refresh. The state file is only rewritten when
+// something meaningful changed, plus a slow heartbeat. No heap
+// allocation happens in the polling loop.
+//
+// It reads the position, character and game language through the
+// ViceHook natives, then the mission state through ViceHook's flowRun
+// export (read-only commands only: "active", "ctl").
 // No writes to the game, no menu and no cheating features.
 //
 // ViceHook: MIT licence. Native identifiers: GTA VI NativeDB,
@@ -13,10 +20,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <ctime>
-#include <string>
-#include <vector>
-#include <algorithm>
 #include "storylist.h"
 
 typedef void (*ScriptMainFn)();
@@ -88,8 +93,14 @@ static const char* languageCode(int value) {
     }
 }
 static int g_language = -1;
+static bool g_languageNativeChecked = false;
+static bool g_languageNativeExists = false;
 static void pollLanguage() {
-    if (!pExists || !pExists(N_GET_CURRENT_LANGUAGE)) return;
+    if (!g_languageNativeChecked) {
+        g_languageNativeChecked = true;
+        g_languageNativeExists = pExists && pExists(N_GET_CURRENT_LANGUAGE);
+    }
+    if (!g_languageNativeExists) return;
     pInit(N_GET_CURRENT_LANGUAGE);
     uint64_t* r = pCall();
     if (r) g_language = (int)(int64_t)r[0];
@@ -99,212 +110,242 @@ static void pollLanguage() {
 struct MissionState {
     bool flowOk = false;       // flowRun answered without an error
     bool inMission = false;    // runner paused (ticking byte at 0)
-    bool isRunningKnown = false;
-    bool isRunning = true;
     bool tickingKnown = false;
     int ticking = -1;
     uint32_t node = 0;
     const char* title = "";    // English title from the ViceHook table
     int chapter = 0;
     int matched = 0;           // number of known active missions
-    std::string signature;     // to log changes only
+    char signature[192] = "";  // to log changes only
 };
 static MissionState g_mission;
+static uint64_t g_runner = 0;  // cached flow runner address
 
-static std::wstring documentsDir() {
-    wchar_t* path = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &path)) && path) {
-        std::wstring d = path;
-        CoTaskMemFree(path);
-        return d;
-    }
-    wchar_t buf[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH);
-    return (n && n < MAX_PATH) ? std::wstring(buf) + L"\\Documents" : L".";
+// Read the runner's ticking byte (1 = free roam, 0 = mission in
+// progress). This single guarded byte read replaces the full flow
+// query for change detection. Returns -1 when unknown.
+static int readTicking() {
+    if (!g_runner) return -1;
+    MEMORY_BASIC_INFORMATION mbi{};
+    const void* addr = (const void*)(uintptr_t)(g_runner + 0x20);
+    if (VirtualQuery(addr, &mbi, sizeof(mbi)) != sizeof(mbi) ||
+        mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        return -1;
+    return *(const volatile unsigned char*)addr;
 }
 
-static void logMissions(const std::string& text) {
-    std::wstring dir = documentsDir() + L"\\ViceCityRich";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    static std::wstring file;
-    if (file.empty()) {
+static wchar_t g_logFile[MAX_PATH] = L"";
+static void logMissionChange(const char* sig) {
+    if (!g_logFile[0]) {
+        wchar_t dir[MAX_PATH] = L"";
+        wchar_t* path = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &path)) && path) {
+            wcsncpy(dir, path, MAX_PATH - 32);
+            CoTaskMemFree(path);
+        } else {
+            DWORD n = GetEnvironmentVariableW(L"USERPROFILE", dir, MAX_PATH - 32);
+            if (!n || n >= MAX_PATH - 32) wcscpy(dir, L".");
+            else wcscat(dir, L"\\Documents");
+        }
+        wcscat(dir, L"\\ViceCityRich");
+        CreateDirectoryW(dir, nullptr);
         time_t t = time(nullptr); struct tm tmv; localtime_s(&tmv, &t);
-        wchar_t name[64];
-        swprintf(name, 64, L"\\missions-%04d%02d%02d-%02d%02d%02d.log",
-                 tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+        swprintf(g_logFile, MAX_PATH, L"%s\\missions-%04d%02d%02d-%02d%02d%02d.log",
+                 dir, tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
-        file = dir + name;
     }
-    FILE* f = _wfopen(file.c_str(), L"ab");
+    FILE* f = _wfopen(g_logFile, L"ab");
     if (!f) return;
     time_t t = time(nullptr); struct tm tmv; localtime_s(&tmv, &t);
-    fprintf(f, "\n[%02d:%02d:%02d] %s\n", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, text.c_str());
+    fprintf(f, "[%02d:%02d:%02d] CHANGE %s\n",
+            tmv.tm_hour, tmv.tm_min, tmv.tm_sec, sig);
     fclose(f);
 }
 
-static std::string jsonEscape(const char* s) {
-    std::string o;
-    for (; *s; s++) {
-        if (*s == '"' || *s == '\\') { o += '\\'; o += *s; }
-        else if ((unsigned char)*s < 0x20) { char b[8]; snprintf(b, 8, "\\u%04x", *s); o += b; }
-        else o += *s;
+static int cmpU32(const void* a, const void* b) {
+    uint32_t x = *(const uint32_t*)a, y = *(const uint32_t*)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+static bool containsNode(const uint32_t* nodes, int n, uint32_t v) {
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (nodes[mid] == v) return true;
+        if (nodes[mid] < v) lo = mid + 1; else hi = mid - 1;
     }
-    return o;
+    return false;
 }
 
-// Read-only flow polling. Called from the script fiber, every 5 s.
+// Full read-only flow query. Expensive (the game formats up to 5000
+// active nodes), so it only runs on a mission-state transition or as
+// a slow refresh — never on a fixed short timer.
 static void pollFlow() {
     if (!pFlowRun) return;
     static char out[65536];
+    static uint32_t nodes[8192];
     MissionState m;
     int okActive = pFlowRun("active 5000", out, sizeof(out));
-    std::string activeOut = out;
     m.flowOk = okActive != 0;
 
-    // Active nodes: 8-digit hex in the output (same parsing as ViceMenu).
-    std::vector<uint32_t> nodes;
-    for (size_t at = activeOut.find("0x"); at != std::string::npos; at = activeOut.find("0x", at + 2)) {
-        // Header lines contain long 0x... addresses: keep only tokens
-        // of exactly 8 hex digits followed by a space or end of line
-        // (the node id format).
-        if (at + 10 <= activeOut.size()) {
-            char c = at + 10 < activeOut.size() ? activeOut[at + 10] : '\n';
-            if (c == ' ' || c == '\n' || c == '\r') {
-                uint32_t v = (uint32_t)strtoul(activeOut.substr(at + 2, 8).c_str(), nullptr, 16);
-                // The table ids are the only reliable source: match
-                // against them directly; addresses will not match.
-                nodes.push_back(v);
+    // Active node ids: 8-digit hex tokens, matched against the table.
+    int n = 0;
+    const char* p = out;
+    while (*p && n < 8192) {
+        while (*p && !isxdigit((unsigned char)*p)) p++;
+        const char* s = p;
+        while (isxdigit((unsigned char)*p)) p++;
+        if (p - s == 8) {
+            uint32_t v = 0;
+            for (const char* q = s; q < p; q++) {
+                v <<= 4;
+                v += (*q >= '0' && *q <= '9') ? (uint32_t)(*q - '0')
+                   : (*q >= 'a' && *q <= 'f') ? (uint32_t)(*q - 'a' + 10)
+                                              : (uint32_t)(*q - 'A' + 10);
             }
+            nodes[n++] = v;
         }
     }
-    // Real "flow active" format: ids as %08X without a 0x prefix, one
-    // per space-separated token. So also parse every 8-digit hex token
-    // and match it against the table.
-    {
-        const char* p = activeOut.c_str();
-        while (*p) {
-            while (*p && !isxdigit((unsigned char)*p)) p++;
-            const char* s = p;
-            while (isxdigit((unsigned char)*p)) p++;
-            if (p - s == 8) nodes.push_back((uint32_t)strtoul(std::string(s, p).c_str(), nullptr, 16));
-        }
-    }
-    std::sort(nodes.begin(), nodes.end());
-    nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+    qsort(nodes, (size_t)n, sizeof(uint32_t), cmpU32);
+    int uniq = 0;
+    for (int i = 0; i < n; i++)
+        if (!uniq || nodes[i] != nodes[uniq - 1]) nodes[uniq++] = nodes[i];
+    n = uniq;
 
     const StoryMission* best = nullptr;
     for (const StoryMission& sm : kStory) {
-        if (std::binary_search(nodes.begin(), nodes.end(), sm.node)) {
-            m.matched++;
-            // Priority: story mission first, then the furthest chapter.
-            if (!best || (strcmp(sm.kind, "Story") == 0 && strcmp(best->kind, "Story") != 0) ||
-                (strcmp(sm.kind, best->kind) == 0 && sm.chapter > best->chapter))
-                best = &sm;
-        }
+        if (!containsNode(nodes, n, sm.node)) continue;
+        m.matched++;
+        // Priority: story mission first, then the furthest chapter.
+        if (!best || (strcmp(sm.kind, "Story") == 0 && strcmp(best->kind, "Story") != 0) ||
+            (strcmp(sm.kind, best->kind) == 0 && sm.chapter > best->chapter))
+            best = &sm;
     }
     if (best) { m.node = best->node; m.title = best->title; m.chapter = best->chapter; }
 
-    int okCtl = pFlowRun("ctl", out, sizeof(out));
-    std::string ctlOut = out;
-    size_t ir = ctlOut.find("IsRunning ");
-    if (okCtl && ir != std::string::npos) {
-        m.isRunningKnown = true;
-        m.isRunning = ctlOut.compare(ir + 10, 4, "true") == 0;
+    // Runner address from "flow active"; cached for the cheap
+    // per-second ticking-byte check.
+    const char* rp = strstr(out, "\nrunner 0x");
+    if (rp) {
+        uint64_t runner = strtoull(rp + 10, nullptr, 16);
+        if (runner) g_runner = runner;
     }
-    // Real signal, confirmed by the ViceHook code: the runner's +0x20
-    // byte is 1 while it is ticking and 0 while a mission is in
-    // progress. IsRunning stays true in both cases (verified in the
-    // 12 December 2026 logs), so it is of no use here.
-    // The runner address comes from "flow active"; read-only access
-    // guarded by VirtualQuery.
-    {
-        size_t rp = activeOut.find("\nrunner 0x");
-        if (rp != std::string::npos) {
-            uint64_t runner = strtoull(activeOut.c_str() + rp + 10, nullptr, 16);
-            if (runner) {
-                MEMORY_BASIC_INFORMATION mbi{};
-                const void* addr = (const void*)(uintptr_t)(runner + 0x20);
-                if (VirtualQuery(addr, &mbi, sizeof(mbi)) == sizeof(mbi) &&
-                    mbi.State == MEM_COMMIT &&
-                    !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
-                    m.tickingKnown = true;
-                    m.ticking = *(const volatile unsigned char*)addr;
-                }
-            }
-        }
-    }
+    int ticking = readTicking();
+    if (ticking >= 0) { m.tickingKnown = true; m.ticking = ticking; }
     m.inMission = m.tickingKnown ? (m.ticking == 0) : (best != nullptr);
 
-    char sig[256];
-    snprintf(sig, sizeof(sig), "ok=%d inMission=%d ticking=%d IsRunning=%s node=%08X title=%s chapter=%d matched=%d",
+    snprintf(m.signature, sizeof(m.signature),
+             "ok=%d inMission=%d ticking=%d node=%08X title=%s chapter=%d matched=%d",
              (int)m.flowOk, (int)m.inMission, m.ticking,
-             m.isRunningKnown ? (m.isRunning ? "true" : "false") : "?",
              m.node, m.title, m.chapter, m.matched);
-    m.signature = sig;
-    if (m.signature != g_mission.signature) {
-        std::string log = std::string("CHANGE ") + sig + "\n--- flow active 5000 ---\n" + activeOut +
-                          "\n--- flow ctl ---\n" + ctlOut;
-        for (const StoryMission& sm : kStory) {
-            if (!std::binary_search(nodes.begin(), nodes.end(), sm.node)) continue;
-            char line[32]; snprintf(line, sizeof(line), "guid 0x%08X", sm.node);
-            pFlowRun(line, out, sizeof(out));
-            log += "\n--- flow " + std::string(line) + " (" + sm.title + ") ---\n" + out;
-        }
-        logMissions(log);
-    }
+    if (strcmp(m.signature, g_mission.signature) != 0)
+        logMissionChange(m.signature);
     g_mission = m;
 }
 
-static std::wstring stateDir() {
-    wchar_t buf[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-    std::wstring d = (n && n < MAX_PATH) ? buf : L".";
-    d += L"\\GTA6RichPresence";
-    CreateDirectoryW(d.c_str(), nullptr);
-    return d;
+// ---------- State file ----------
+static wchar_t g_stateTmp[MAX_PATH] = L"";
+static wchar_t g_stateDst[MAX_PATH] = L"";
+static void initStatePaths() {
+    wchar_t dir[MAX_PATH] = L"";
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH - 32);
+    if (!n || n >= MAX_PATH - 32) wcscpy(dir, L".");
+    wcscat(dir, L"\\GTA6RichPresence");
+    CreateDirectoryW(dir, nullptr);
+    swprintf(g_stateTmp, MAX_PATH, L"%s\\state.json.tmp", dir);
+    swprintf(g_stateDst, MAX_PATH, L"%s\\state.json", dir);
 }
 
 static void writeState(const char* character, uint64_t model, float x, float y, float z, bool inGame) {
-    std::wstring dir = stateDir();
-    std::wstring tmp = dir + L"\\state.json.tmp";
-    std::wstring dst = dir + L"\\state.json";
-    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (!g_stateDst[0]) initStatePaths();
+    // Mission titles come from a fixed table; escape into a stack
+    // buffer instead of allocating a string.
+    char title[160];
+    size_t o = 0;
+    for (const char* s = g_mission.title; *s && o + 2 < sizeof(title); s++) {
+        if (*s == '"' || *s == '\\') title[o++] = '\\';
+        if ((unsigned char)*s >= 0x20) title[o++] = *s;
+    }
+    title[o] = 0;
+    FILE* f = _wfopen(g_stateTmp, L"wb");
     if (!f) return;
-    long long ts = (long long)time(nullptr);
     fprintf(f,
         "{\"ts\":%lld,\"in_game\":%s,\"character\":\"%s\",\"model_key\":\"0x%016llx\","
         "\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,"
         "\"in_mission\":%s,\"mission\":\"%s\",\"chapter\":%d,\"mission_node\":\"0x%08X\","
-        "\"flow_ok\":%s,\"missions_matched\":%d," 
+        "\"flow_ok\":%s,\"missions_matched\":%d,"
         "\"language\":%d,\"language_code\":\"%s\"}\n",
-        ts, inGame ? "true" : "false", character,
+        (long long)time(nullptr), inGame ? "true" : "false", character,
         (unsigned long long)model, x, y, z,
         g_mission.inMission ? "true" : "false",
-        jsonEscape(g_mission.title).c_str(), g_mission.chapter, g_mission.node,
+        title, g_mission.chapter, g_mission.node,
         g_mission.flowOk ? "true" : "false", g_mission.matched,
         g_language, languageCode(g_language));
     fclose(f);
-    MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+    MoveFileExW(g_stateTmp, g_stateDst, MOVEFILE_REPLACE_EXISTING);
 }
 
 static void scriptMain() {
     int tick = 0;
+    int lastFullFlow = -1000;
+    bool playerNativeKnown = false;
+    // Last written state, to skip redundant file writes.
+    float lastX = 1e9f, lastY = 1e9f;
+    uint64_t lastModel = ~0ull;
+    bool lastInGame = false, lastInMission = false;
+    uint32_t lastNode = 0xFFFFFFFFu;
+    int lastLanguage = -999, lastWrite = -1000;
+    pollLanguage();
+    pollFlow();
+    lastFullFlow = 0;
     for (;;) {
         pWait(1000);
-        if (++tick % 5 == 0) { pollFlow(); pollLanguage(); }
-        if (!pExists || !pExists(N_PLAYER_PED_ID)) {
-            writeState("unknown", 0, 0, 0, 0, false);
-            continue;
+        tick++;
+        // Language almost never changes: refresh every 30 s.
+        if (tick % 30 == 0) pollLanguage();
+        // Mission change detection: one byte read per second. The
+        // full flow query runs only on a transition, or as a slow
+        // refresh (30 s in free roam, 15 s in a mission, 5 s while
+        // the runner is still unknown).
+        int ticking = readTicking();
+        int refreshAfter = !g_mission.tickingKnown ? 5
+                         : g_mission.inMission ? 15 : 30;
+        if ((ticking >= 0 && g_mission.tickingKnown && ticking != g_mission.ticking) ||
+            tick - lastFullFlow >= refreshAfter) {
+            pollFlow();
+            lastFullFlow = tick;
         }
-        Entity me = callEntity(N_PLAYER_PED_ID);
-        if (!me.valid()) { writeState("unknown", 0, 0, 0, 0, false); continue; }
-        float x = 0, y = 0, z = 0;
-        if (!callCoords(me, x, y, z)) { writeState("unknown", 0, 0, 0, 0, false); continue; }
-        uint64_t model = callModel(me);
         const char* ch = "unknown";
-        if (model == MODEL_LUCIA) ch = "lucia";
-        else if (model == MODEL_JASON) ch = "jason";
-        writeState(ch, model, x, y, z, true);
+        uint64_t model = 0;
+        float x = 0, y = 0, z = 0;
+        bool inGame = false;
+        if (!playerNativeKnown && pExists && pExists(N_PLAYER_PED_ID))
+            playerNativeKnown = true;
+        if (playerNativeKnown) {
+            Entity me = callEntity(N_PLAYER_PED_ID);
+            if (me.valid() && callCoords(me, x, y, z)) {
+                inGame = true;
+                model = callModel(me);
+                if (model == MODEL_LUCIA) ch = "lucia";
+                else if (model == MODEL_JASON) ch = "jason";
+            }
+        }
+        // Write only on a meaningful change (moved 40 m, character,
+        // mission, language, in/out of game) or every 10 s as a
+        // heartbeat so the companion knows the game is alive.
+        float dx = x - lastX, dy = y - lastY;
+        bool changed = inGame != lastInGame || model != lastModel ||
+                       g_mission.inMission != lastInMission ||
+                       g_mission.node != lastNode ||
+                       g_language != lastLanguage ||
+                       (inGame && dx * dx + dy * dy >= 1600.0f);
+        if (changed || tick - lastWrite >= 10) {
+            writeState(ch, model, x, y, z, inGame);
+            lastX = x; lastY = y; lastModel = model;
+            lastInGame = inGame; lastInMission = g_mission.inMission;
+            lastNode = g_mission.node; lastLanguage = g_language;
+            lastWrite = tick;
+        }
     }
 }
 

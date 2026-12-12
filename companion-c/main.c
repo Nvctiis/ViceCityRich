@@ -258,8 +258,10 @@ static Config load_config(void) {
     return c;
 }
 
+static int valid_label(const char *s);
+static int road_label(const char *s);
 // Places
-typedef struct { float x, y; char *name, *district, *area; } Place;
+typedef struct { float x, y; char *name, *district, *area; int named; } Place;
 static Place *g_places = NULL;
 static int g_nplaces = 0;
 
@@ -298,6 +300,7 @@ static void parse_places(char *txt) {
         g_places[g_nplaces].name = xstrdup(name);
         g_places[g_nplaces].district = xstrdup(f[3]);
         g_places[g_nplaces].area = xstrdup(f[4]);
+        g_places[g_nplaces].named = valid_label(g_places[g_nplaces].name);
         g_nplaces++;
     }
 }
@@ -445,6 +448,37 @@ static void resolve_from(Resolved *r, const char *landmark,
     district_of(district, area, r->city, r->district, sizeof(r->district));
     finish_resolved(r, city_locative);
 }
+typedef struct { char *district, *area; double cx, cy; } DistrictCenter;
+static DistrictCenter *g_districts = NULL;
+static int g_ndistricts = 0;
+// Built once at startup: the old code rebuilt this aggregation with
+// allocations and string comparisons on every resolve() call.
+static void build_district_centers(void) {
+    typedef struct { char *district, *area; double sx, sy; int n; } Agg;
+    Agg *agg = NULL; int nagg = 0, acap = 0;
+    for (int i = 0; i < g_nplaces; i++) {
+        Place *pl = &g_places[i];
+        if (!valid_label(pl->district) || road_label(pl->district)) continue;
+        int j;
+        for (j = 0; j < nagg; j++)
+            if (!strcmp(agg[j].district, pl->district) && !strcmp(agg[j].area, pl->area)) break;
+        if (j == nagg) {
+            if (nagg >= acap) { acap = acap ? acap * 2 : 256; agg = (Agg *)realloc(agg, sizeof(Agg) * acap); }
+            agg[nagg].district = pl->district; agg[nagg].area = pl->area;
+            agg[nagg].sx = agg[nagg].sy = 0; agg[nagg].n = 0; nagg++;
+        }
+        agg[j].sx += pl->x; agg[j].sy += pl->y; agg[j].n++;
+    }
+    g_districts = (DistrictCenter *)malloc(sizeof(DistrictCenter) * (nagg ? nagg : 1));
+    g_ndistricts = nagg;
+    for (int j = 0; j < nagg; j++) {
+        g_districts[j].district = agg[j].district;
+        g_districts[j].area = agg[j].area;
+        g_districts[j].cx = agg[j].sx / agg[j].n;
+        g_districts[j].cy = agg[j].sy / agg[j].n;
+    }
+    free(agg);
+}
 // Resolve coordinates to a displayable place.
 static void resolve(float x, float y, Resolved *r) {
     int best = -1; float bd = 0;
@@ -453,7 +487,7 @@ static void resolve(float x, float y, Resolved *r) {
         float dx = g_places[i].x - x, dy = g_places[i].y - y;
         float d = dx * dx + dy * dy;
         if (best < 0 || d < bd) { best = i; bd = d; }
-        if (valid_label(g_places[i].name) && (best_named < 0 || d < bnd)) {
+        if (g_places[i].named && (best_named < 0 || d < bnd)) {
             best_named = i; bnd = d;
         }
     }
@@ -486,30 +520,16 @@ static void resolve(float x, float y, Resolved *r) {
             return;
         }
     }
-    // Otherwise, use the center of the nearest district.
-    typedef struct { char *district, *area; double sx, sy; int n; } Agg;
-    Agg *agg = NULL; int nagg = 0, acap = 0;
-    for (int i = 0; i < g_nplaces; i++) {
-        Place *p = &g_places[i];
-        if (!valid_label(p->district) || road_label(p->district)) continue;
-        int j;
-        for (j = 0; j < nagg; j++)
-            if (!strcmp(agg[j].district, p->district) && !strcmp(agg[j].area, p->area)) break;
-        if (j == nagg) {
-            if (nagg >= acap) { acap = acap ? acap * 2 : 256; agg = (Agg *)realloc(agg, sizeof(Agg) * acap); }
-            agg[nagg].district = p->district; agg[nagg].area = p->area;
-            agg[nagg].sx = agg[nagg].sy = 0; agg[nagg].n = 0; nagg++;
-        }
-        agg[j].sx += p->x; agg[j].sy += p->y; agg[j].n++;
-    }
+    // Otherwise, use the center of the nearest district. District
+    // centers are precomputed once (see build_district_centers).
     int bi = -1; double bdd = 0;
-    for (int j = 0; j < nagg; j++) {
-        double cx = agg[j].sx / agg[j].n, cy = agg[j].sy / agg[j].n;
-        double d = (cx - x) * (cx - x) + (cy - y) * (cy - y);
+    for (int j = 0; j < g_ndistricts; j++) {
+        double dx = g_districts[j].cx - x, dy = g_districts[j].cy - y;
+        double d = dx * dx + dy * dy;
         if (bi < 0 || d < bdd) { bi = j; bdd = d; }
     }
     if (bi >= 0) {
-        resolve_from(r, NULL, agg[bi].district, agg[bi].area);
+        resolve_from(r, NULL, g_districts[bi].district, g_districts[bi].area);
     } else {
         memset(r, 0, sizeof(*r));
         snprintf(r->city, sizeof(r->city), "Leonida");
@@ -517,7 +537,6 @@ static void resolve(float x, float y, Resolved *r) {
         snprintf(r->place, sizeof(r->place), "Leonida");
         snprintf(r->place_phrase, sizeof(r->place_phrase), "%s", FR_LOC_SOMEWHERE);
     }
-    free(agg);
 }
 
 // Place phrase in the current language. French keeps its locative
@@ -590,8 +609,14 @@ static void state_path(char *out, size_t cap) {
     snprintf(out, cap, "%s\\state.json", dir);
 }
 static int read_state_from(const char *path, State *st) {
-    char *txt = read_file(path, NULL);
-    if (!txt) return STATE_ABSENT;
+    // Static buffer: this runs every two seconds, no allocation.
+    static char txt[4096];
+    FILE *f = fopen(path, "rb");
+    if (!f) return STATE_ABSENT;
+    size_t got = fread(txt, 1, sizeof(txt) - 1, f);
+    fclose(f);
+    txt[got] = 0;
+    if (!got) return STATE_UNREADABLE;
     double ts, x, y;
     int ok = json_num(txt, "ts", &ts) && json_num(txt, "x", &x) && json_num(txt, "y", &y);
     if (ok) {
@@ -606,7 +631,6 @@ static int read_state_from(const char *path, State *st) {
         json_text(txt, "mission", st->mission, sizeof(st->mission));
         json_text(txt, "language_code", st->language_code, sizeof(st->language_code));
     }
-    free(txt);
     return ok ? STATE_OK : STATE_UNREADABLE;
 }
 static int read_state(State *st) {
@@ -2098,6 +2122,9 @@ static int uninstall_all(void) {
 }
 int main(int argc, char **argv) {
 #ifdef _WIN32
+    // Presence publishing must never compete with the game for CPU.
+    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     // With no option, the program stays in the background with its icon
     // near the clock. Explicit options open the console.
     int explicit_mode = 0;
@@ -2132,6 +2159,7 @@ int main(int argc, char **argv) {
     printf("[Startup] Loading places... (%llu ms)\n", mini_tick_ms() - t0);
 #endif
     load_places();
+    build_district_centers();
     printf("GTA VI Rich Presence: %d places loaded.\n", g_nplaces);
 #ifdef _WIN32
     printf("[Startup] Places ready in %llu ms.\n", mini_tick_ms() - t0);
@@ -2307,8 +2335,23 @@ int main(int argc, char **argv) {
             session_start = now_sec();
             printf("In game: %s (fresh state.json, %lld s old).\n", st.character, age);
         }
+        // Reuse the previous place when the player barely moved and
+        // nothing else changed: resolving scans all places.
+        static float cache_x = 1e9f, cache_y = 1e9f;
+        static int cache_mission = -1, cache_lang = -1;
+        static char cache_character[64] = "", cache_mission_name[256] = "";
+        static char cache_details[1024] = "";
+        float mdx = st.x - cache_x, mdy = st.y - cache_y;
+        int reuse = cache_details[0] && mdx * mdx + mdy * mdy < 625.0f &&
+                    cache_mission == st.in_mission && cache_lang == g_lang_idx &&
+                    !strcmp(cache_character, st.character) &&
+                    !strcmp(cache_mission_name, st.mission);
         Resolved r;
         char tmp[1024], tmp2[1024], details[1024];
+        if (reuse) {
+            snprintf(details, sizeof(details), "%s", cache_details);
+            goto details_ready;
+        }
         resolve(st.x, st.y, &r);
         if (st.in_mission) {
             format_mission(L(), st.mission, st.chapter, details, sizeof(details));
@@ -2323,6 +2366,12 @@ int main(int argc, char **argv) {
             replace_all(tmp, "{landmark}", r.landmark, tmp2, sizeof(tmp2));
             replace_all(tmp2, "{place}", r.place, details, sizeof(details));
         }
+        cache_x = st.x; cache_y = st.y;
+        cache_mission = st.in_mission; cache_lang = g_lang_idx;
+        snprintf(cache_character, sizeof(cache_character), "%s", st.character);
+        snprintf(cache_mission_name, sizeof(cache_mission_name), "%s", st.mission);
+        snprintf(cache_details, sizeof(cache_details), "%s", details);
+    details_ready:;
         const char *small = cfg.small_unknown, *small_name = "";
         if (!strcmp(st.character, "jason")) { small = cfg.small_jason; small_name = "Jason"; }
         else if (!strcmp(st.character, "lucia")) { small = cfg.small_lucia; small_name = "Lucia"; }
@@ -2370,7 +2419,7 @@ int main(int argc, char **argv) {
         }
         int changed = strcmp(activity, last_sent) != 0;
         // Periodic resend to cover a reconnection or a lost response.
-        if ((changed && now_sec() - last_send_ts >= 5) || now_sec() - last_send_ts >= 15) {
+        if ((changed && now_sec() - last_send_ts >= 5) || now_sec() - last_send_ts >= 60) {
             if (connected) {
                 printf("[Discord] Sending SET_ACTIVITY: %s\n", details);
                 if (discord_set_activity(activity)) {
