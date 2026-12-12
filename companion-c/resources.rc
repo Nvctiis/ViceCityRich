@@ -16,11 +16,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "GTA6RichPresence"
             VALUE "FileDescription", "Live Discord presence for GTA VI under Vodka: location or mission, and character, in thirteen languages"
-            VALUE "FileVersion", "1.1.0"
+            VALUE "FileVersion", "1.2.0"
             VALUE "InternalName", "GTA6RichPresence"
             VALUE "OriginalFilename", "GTA6RichPresence.exe"
             VALUE "ProductName", "GTA6RichPresence"
-            VALUE "ProductVersion", "1.1.0"
+            VALUE "ProductVersion", "1.2.0"
         END
     END
     BLOCK "VarFileInfo"

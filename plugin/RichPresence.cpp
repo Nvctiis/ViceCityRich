@@ -119,38 +119,43 @@ struct MissionState {
     char signature[192] = "";  // to log changes only
 };
 static MissionState g_mission;
+static char g_pendingLog[192] = "";
 static uint64_t g_runner = 0;  // cached flow runner address
 
 // Read the runner's ticking byte (1 = free roam, 0 = mission in
 // progress). This single guarded byte read replaces the full flow
 // query for change detection. Returns -1 when unknown.
+static uintptr_t g_regionBase = 0, g_regionEnd = 0;
 static int readTicking() {
     if (!g_runner) return -1;
-    MEMORY_BASIC_INFORMATION mbi{};
-    const void* addr = (const void*)(uintptr_t)(g_runner + 0x20);
-    if (VirtualQuery(addr, &mbi, sizeof(mbi)) != sizeof(mbi) ||
-        mbi.State != MEM_COMMIT ||
-        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-        return -1;
+    uintptr_t addr = (uintptr_t)(g_runner + 0x20);
+    if (addr < g_regionBase || addr >= g_regionEnd) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery((const void*)addr, &mbi, sizeof(mbi)) != sizeof(mbi) ||
+            mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
+            !(mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                             PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                             PAGE_EXECUTE_WRITECOPY))) {
+            g_regionBase = g_regionEnd = 0;
+            return -1;
+        }
+        g_regionBase = (uintptr_t)mbi.BaseAddress;
+        g_regionEnd = g_regionBase + mbi.RegionSize;
+        if (addr + 1 > g_regionEnd) return -1;
+    }
     return *(const volatile unsigned char*)addr;
 }
 
 static wchar_t g_logFile[MAX_PATH] = L"";
 static void logMissionChange(const char* sig) {
     static int lines = 0;
-    if (++lines > 1000) return; // never grow without bound
+    if (++lines > 200) return; // never grow without bound
     if (!g_logFile[0]) {
         wchar_t dir[MAX_PATH] = L"";
-        wchar_t* path = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &path)) && path) {
-            wcsncpy(dir, path, MAX_PATH - 32);
-            CoTaskMemFree(path);
-        } else {
-            DWORD n = GetEnvironmentVariableW(L"USERPROFILE", dir, MAX_PATH - 32);
-            if (!n || n >= MAX_PATH - 32) wcscpy(dir, L".");
-            else wcscat(dir, L"\\Documents");
-        }
-        wcscat(dir, L"\\ViceCityRich");
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH - 32);
+        if (!n || n >= MAX_PATH - 32) wcscpy(dir, L".");
+        wcscat(dir, L"\\GTA6RichPresence");
         CreateDirectoryW(dir, nullptr);
         time_t t = time(nullptr); struct tm tmv; localtime_s(&tmv, &t);
         swprintf(g_logFile, MAX_PATH, L"%s\\missions-%04d%02d%02d-%02d%02d%02d.log",
@@ -240,8 +245,9 @@ static void pollFlow() {
              "ok=%d inMission=%d ticking=%d node=%08X title=%s chapter=%d matched=%d",
              (int)m.flowOk, (int)m.inMission, m.ticking,
              m.node, m.title, m.chapter, m.matched);
-    if (strcmp(m.signature, g_mission.signature) != 0)
-        logMissionChange(m.signature);
+    if (m.inMission != g_mission.inMission || m.node != g_mission.node ||
+        m.flowOk != g_mission.flowOk)
+        strncpy(g_pendingLog, m.signature, sizeof(g_pendingLog) - 1);
     g_mission = m;
 }
 
@@ -287,10 +293,60 @@ static void writeState(const char* character, uint64_t model, float x, float y, 
     MoveFileExW(g_stateTmp, g_stateDst, MOVEFILE_REPLACE_EXISTING);
 }
 
+struct Snapshot {
+    char character[16]; uint64_t model; float x, y, z; bool inGame;
+    MissionState mission; int language; char logSig[192];
+};
+static Snapshot g_snap;
+static CRITICAL_SECTION g_snapLock;
+static HANDLE g_snapEvent = nullptr;
+static bool g_workerStarted = false;
+static DWORD WINAPI ioWorker(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;) {
+        WaitForSingleObject(g_snapEvent, INFINITE);
+        Snapshot snap;
+        EnterCriticalSection(&g_snapLock);
+        snap = g_snap;
+        g_snap.logSig[0] = 0;
+        LeaveCriticalSection(&g_snapLock);
+        MissionState savedMission = g_mission;
+        int savedLanguage = g_language;
+        g_mission = snap.mission;
+        g_language = snap.language;
+        writeState(snap.character, snap.model, snap.x, snap.y, snap.z, snap.inGame);
+        if (snap.logSig[0]) logMissionChange(snap.logSig);
+        g_mission = savedMission;
+        g_language = savedLanguage;
+    }
+}
+static void queueState(const char* ch, uint64_t model, float x, float y, float z, bool inGame) {
+    if (!g_workerStarted) {
+        InitializeCriticalSection(&g_snapLock);
+        g_snapEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        HANDLE t = g_snapEvent ? CreateThread(nullptr, 0, ioWorker, nullptr, 0, nullptr) : nullptr;
+        if (t) CloseHandle(t);
+        g_workerStarted = t != nullptr;
+        if (!g_workerStarted) { writeState(ch, model, x, y, z, inGame); return; }
+    }
+    EnterCriticalSection(&g_snapLock);
+    memset(&g_snap, 0, sizeof(g_snap));
+    strncpy(g_snap.character, ch, sizeof(g_snap.character) - 1);
+    g_snap.model = model; g_snap.x = x; g_snap.y = y; g_snap.z = z;
+    g_snap.inGame = inGame; g_snap.mission = g_mission; g_snap.language = g_language;
+    strncpy(g_snap.logSig, g_pendingLog, sizeof(g_snap.logSig) - 1);
+    g_pendingLog[0] = 0;
+    LeaveCriticalSection(&g_snapLock);
+    SetEvent(g_snapEvent);
+}
+
 static void scriptMain() {
     int tick = 0;
     int lastFullFlow = -1000;
     bool playerNativeKnown = false;
+    uint64_t cachedModel = 0;
+    Entity lastEntity;
+    int lastModelPoll = -1000;
     // Last written state, to skip redundant file writes.
     float lastX = 1e9f, lastY = 1e9f;
     uint64_t lastModel = ~0ull;
@@ -301,33 +357,44 @@ static void scriptMain() {
     pollFlow();
     lastFullFlow = 0;
     for (;;) {
-        pWait(1000);
-        tick++;
+        pWait(2000);
+        tick += 2;
         // Language almost never changes: refresh every 30 s.
-        if (tick % 30 == 0) pollLanguage();
+        if (tick % 300 == 22) pollLanguage();
         // Mission change detection: one byte read per second. The
         // full flow query runs only on a transition, or as a slow
         // refresh (30 s in free roam, 15 s in a mission, 5 s while
         // the runner is still unknown).
         int ticking = readTicking();
-        int refreshAfter = !g_mission.tickingKnown ? 5
-                         : g_mission.inMission ? 15 : 30;
-        if ((ticking >= 0 && g_mission.tickingKnown && ticking != g_mission.ticking) ||
-            tick - lastFullFlow >= refreshAfter) {
+        static int unknownRefresh = 10;
+        int refreshAfter = !g_mission.tickingKnown ? unknownRefresh
+                         : g_mission.inMission ? 45 : 180;
+        bool flowDue = (ticking >= 0 && g_mission.tickingKnown && ticking != g_mission.ticking) ||
+                       tick - lastFullFlow >= refreshAfter;
+        bool flowRan = false;
+        if (flowDue && tick - lastFullFlow >= 10) {
             pollFlow();
+            flowRan = true;
             lastFullFlow = tick;
+            if (g_mission.tickingKnown) unknownRefresh = 10;
+            else if (unknownRefresh < 60) unknownRefresh *= 2;
         }
         const char* ch = "unknown";
         uint64_t model = 0;
         float x = 0, y = 0, z = 0;
         bool inGame = false;
-        if (!playerNativeKnown && pExists && pExists(N_PLAYER_PED_ID))
+        if (!playerNativeKnown && tick % 30 == 0 && pExists && pExists(N_PLAYER_PED_ID))
             playerNativeKnown = true;
         if (playerNativeKnown) {
             Entity me = callEntity(N_PLAYER_PED_ID);
             if (me.valid() && callCoords(me, x, y, z)) {
                 inGame = true;
-                model = callModel(me);
+                if (!cachedModel || me.a != lastEntity.a || me.b != lastEntity.b || tick - lastModelPoll >= 30) {
+                    cachedModel = callModel(me);
+                    lastModelPoll = tick;
+                }
+                lastEntity = me;
+                model = cachedModel;
                 if (model == MODEL_LUCIA) ch = "lucia";
                 else if (model == MODEL_JASON) ch = "jason";
             }
@@ -340,9 +407,9 @@ static void scriptMain() {
                        g_mission.inMission != lastInMission ||
                        g_mission.node != lastNode ||
                        g_language != lastLanguage ||
-                       (inGame && dx * dx + dy * dy >= 1600.0f);
-        if (changed || tick - lastWrite >= 10) {
-            writeState(ch, model, x, y, z, inGame);
+                       (inGame && !g_mission.inMission && dx * dx + dy * dy >= 10000.0f);
+        if (!flowRan && (changed || tick - lastWrite >= 20)) {
+            queueState(ch, model, x, y, z, inGame);
             lastX = x; lastY = y; lastModel = model;
             lastInGame = inGame; lastInMission = g_mission.inMission;
             lastNode = g_mission.node; lastLanguage = g_language;

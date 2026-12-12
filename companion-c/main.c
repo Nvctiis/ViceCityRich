@@ -858,14 +858,12 @@ static int write_frame_to(HANDLE h, unsigned opcode, const char *payload) {
     memcpy(frame, hdr, 8);
     memcpy(frame + 8, payload, len);
     while (__sync_lock_test_and_set(&g_write_lock, 1)) Sleep(1); // atomic, no import
-    char line[4600];
-    snprintf(line, sizeof(line),
-             "[Discord] Frame sent: opcode %u, length %u bytes, JSON: %s",
-             opcode, len, payload);
-    log_line(line);
+    // Routine frames are not logged: synchronous log writes on every
+    // presence update can disturb a long game session.
     // Overlapped write with completion wait, compatible with the read.
     DWORD written = 0;
-    HANDLE ev = CreateEventA(NULL, 1, 0, NULL);
+    static HANDLE ev = NULL;
+    if (!ev) ev = CreateEventA(NULL, 1, 0, NULL);
     OVERLAPPED ov;
     memset(&ov, 0, sizeof(ov));
     ov.hEvent = ev;
@@ -876,7 +874,6 @@ static int write_frame_to(HANDLE h, unsigned opcode, const char *payload) {
     }
     int ok = wok && written == 8 + len;
     if (!ok) g_last_write_error = GetLastError();
-    if (ev) CloseHandle(ev);
     __sync_lock_release(&g_write_lock);
     return ok;
 }
@@ -885,6 +882,7 @@ static int write_frame(unsigned opcode, const char *payload) {
 }
 typedef struct { HANDLE h; int generation; } ReaderArg;
 static DWORD WINAPI reader_thread(LPVOID arg) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     ReaderArg *ra = (ReaderArg *)arg;
     HANDLE h = ra->h;
     int generation = ra->generation;
@@ -901,7 +899,7 @@ static DWORD WINAPI reader_thread(LPVOID arg) {
             break;
         }
         unsigned opcode = hdr[0], len = hdr[1];
-        if (len > 1048576) {
+        if (len > 65535) {
             char line[256];
             snprintf(line, sizeof(line),
                      "[Discord] Received frame too large (opcode %u, length %u): "
@@ -910,11 +908,8 @@ static DWORD WINAPI reader_thread(LPVOID arg) {
             log_line(line);
             break;
         }
-        char *payload = (char *)malloc(len + 1);
-        if (!payload) {
-            log_line("[Discord] Out of memory in the reader thread: finished.");
-            break;
-        }
+        static char payload_buf[65536];
+        char *payload = payload_buf;
         if (len && !read_exact(h, ev, payload, len, &done)) {
             char line[256];
             snprintf(line, sizeof(line),
@@ -922,7 +917,6 @@ static DWORD WINAPI reader_thread(LPVOID arg) {
                      "%u/%u bytes received): reader thread finished.",
                      opcode, done, len);
             log_line(line);
-            free(payload);
             break;
         }
         payload[len] = 0;
@@ -931,14 +925,12 @@ static DWORD WINAPI reader_thread(LPVOID arg) {
             if (!write_frame_to(h, 4, payload)) {
                 log_line("[Discord] Failed to send PONG: broken pipe, "
                          "reader thread finished.");
-                free(payload);
                 break;
             }
         } else {
             handle_discord_frame(opcode, payload);
-            if (opcode == 2) { free(payload); break; }
+            if (opcode == 2) break;
         }
-        free(payload);
     }
     if (ev) CloseHandle(ev);
     // Only the current generation's reader reports a disconnect.
@@ -960,7 +952,7 @@ static int discord_connect(const char *client_id) {
         char path[64];
         snprintf(path, sizeof(path), "\\\\.\\pipe\\discord-ipc-%d", i);
         // Short timeout for each candidate pipe.
-        if (!WaitNamedPipeA(path, 200)) {
+        if (!WaitNamedPipeA(path, 10)) {
             last_err = GetLastError();
             snprintf(line, sizeof(line),
                      "[Discord]   discord-ipc-%d: unavailable (Windows error %lu).",
@@ -1565,6 +1557,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 }
 static DWORD WINAPI tray_thread(void *arg) {
     (void)arg;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     HINSTANCE inst = GetModuleHandleA(NULL);
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
@@ -2267,7 +2260,7 @@ int main(int argc, char **argv) {
                 set_language(idx, 0, "game");
         }
         long long age = (code == STATE_OK) ? now_sec() - st.ts : -1;
-        int fresh = code == STATE_OK && st.in_game && age >= -5 && age <= 15;
+        int fresh = code == STATE_OK && st.in_game && age >= -5 && age <= 45;
         // Connect to Discord from startup.
         if (connected && g_handshake_state == -2) {
             discord_close();
@@ -2276,11 +2269,11 @@ int main(int argc, char **argv) {
             printf("[Discord] Connection lost, retrying in 5 s...\n");
             last_connect_try = now_sec() - 10;
         }
-        if (!connected && now_sec() - last_connect_try >= 15) {
+        if (!connected && now_sec() - last_connect_try >= 30) {
             last_connect_try = now_sec();
             connected = discord_connect(client_id);
             if (!connected)
-                printf("[Discord] Retrying connection in 15 s...\n");
+                printf("[Discord] Retrying connection in 30 s...\n");
             else
                 printf("[Discord] Connected: presence will be sent as soon as the game is detected.\n");
         }
@@ -2295,7 +2288,7 @@ int main(int argc, char **argv) {
             int wait_code = code == STATE_ABSENT ? 1
                           : code == STATE_UNREADABLE ? 2
                           : !st.in_game ? 3 : 4;
-            if (wait_code != last_wait_code || now_sec() - last_wait_log >= 10) {
+            if (wait_code != last_wait_code || now_sec() - last_wait_log >= 60) {
                 last_wait_code = wait_code;
                 last_wait_log = now_sec();
                 if (wait_code == 1)
@@ -2316,7 +2309,7 @@ int main(int argc, char **argv) {
             }
             snprintf(g_status, sizeof(g_status), "%s",
                      connected ? L()->waiting_game : L()->waiting_both);
-            sleep_secs(2);
+            sleep_secs(5);
             continue;
         }
         last_wait_code = -1;
@@ -2331,7 +2324,7 @@ int main(int argc, char **argv) {
         static char cache_character[64] = "", cache_mission_name[256] = "";
         static char cache_details[1024] = "";
         float mdx = st.x - cache_x, mdy = st.y - cache_y;
-        int reuse = cache_details[0] && mdx * mdx + mdy * mdy < 625.0f &&
+        int reuse = cache_details[0] && mdx * mdx + mdy * mdy < 10000.0f &&
                     cache_mission == st.in_mission && cache_lang == g_lang_idx &&
                     !strcmp(cache_character, st.character) &&
                     !strcmp(cache_mission_name, st.mission);
@@ -2408,9 +2401,10 @@ int main(int argc, char **argv) {
         }
         int changed = strcmp(activity, last_sent) != 0;
         // Periodic resend to cover a reconnection or a lost response.
-        if ((changed && now_sec() - last_send_ts >= 5) || now_sec() - last_send_ts >= 60) {
+        if ((changed && now_sec() - last_send_ts >= 10) || now_sec() - last_send_ts >= 300) {
             if (connected) {
-                printf("[Discord] Sending SET_ACTIVITY: %s\n", details);
+                static int send_logged = 0;
+                if (!send_logged) { send_logged = 1; printf("[Discord] Sending SET_ACTIVITY: %s\n", details); }
                 if (discord_set_activity(activity)) {
                     snprintf(last_sent, sizeof(last_sent), "%s", activity);
                     last_send_ts = now_sec();
@@ -2421,7 +2415,7 @@ int main(int argc, char **argv) {
                 last_send_ts = now_sec();
             }
         }
-        sleep_secs(2);
+        sleep_secs(5);
     }
 #endif
 }
