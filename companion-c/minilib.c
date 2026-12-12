@@ -200,6 +200,7 @@ int snprintf(char *out, size_t cap, const char *fmt, ...) {
 }
 // Logging: mirror console output to the log file immediately.
 static HANDLE g_log_handle = INVALID_HANDLE_VALUE;
+void mini_log_flush(void);
 int mini_log_open(const char *path) {
     HANDLE h = CreateFileA(path, GENERIC_WRITE, 0x1 | 0x2, NULL,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -208,21 +209,35 @@ int mini_log_open(const char *path) {
     return 1;
 }
 void mini_log_close(void) {
+    mini_log_flush();
     if (g_log_handle != INVALID_HANDLE_VALUE) {
         CloseHandle(g_log_handle);
         g_log_handle = INVALID_HANDLE_VALUE;
     }
 }
-void mini_log_write(const char *buf, int n) {
-    // Hard cap: a log must never grow without bound over a long
-    // session (synchronous writes, possibly into a synced folder).
-    static unsigned long long written = 0;
-    if (g_log_handle != INVALID_HANDLE_VALUE && n > 0 &&
-        written < 512ULL * 1024) {
+static char g_log_buf[8192];
+static int g_log_len = 0;
+static unsigned long long g_log_written = 0;
+void mini_log_flush(void) {
+    if (g_log_handle != INVALID_HANDLE_VALUE && g_log_len > 0 &&
+        g_log_written < 512ULL * 1024) {
         DWORD put = 0;
-        WriteFile(g_log_handle, buf, (DWORD)n, &put, NULL);
-        written += put;
+        WriteFile(g_log_handle, g_log_buf, (DWORD)g_log_len, &put, NULL);
+        g_log_written += put;
     }
+    g_log_len = 0;
+}
+void mini_log_write(const char *buf, int n) {
+    // Buffered and capped: synchronous log writes into a possibly
+    // synced Documents folder must not disturb a game session.
+    if (n <= 0 || g_log_written >= 512ULL * 1024) return;
+    if (n > (int)sizeof(g_log_buf)) { mini_log_flush(); 
+        if (g_log_handle != INVALID_HANDLE_VALUE) { DWORD put=0; WriteFile(g_log_handle, buf, (DWORD)n, &put, NULL); g_log_written += put; }
+        return;
+    }
+    if (g_log_len + n > (int)sizeof(g_log_buf)) mini_log_flush();
+    memcpy(g_log_buf + g_log_len, buf, (size_t)n);
+    g_log_len += n;
 }
 int printf(const char *fmt, ...) {
     // Local buffer: log lines from different threads do not interleave.

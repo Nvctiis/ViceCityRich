@@ -259,6 +259,7 @@ int puts(const char *);
 unsigned long long mini_tick_ms(void);
 int mini_log_open(const char *path);
 void mini_log_write(const char *buf, int n);
+void mini_log_flush(void);
 void mini_log_close(void);
 int fflush(void *);
 #define stdout ((void *)0)

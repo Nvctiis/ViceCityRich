@@ -854,10 +854,10 @@ static int write_frame_to(HANDLE h, unsigned opcode, const char *payload) {
     if (8 + len > sizeof(frame_buf)) return 0;
     char *frame = frame_buf;
     if (!frame) { g_last_write_error = 0; return 0; }
+    while (__sync_lock_test_and_set(&g_write_lock, 1)) Sleep(1); // atomic, no import
     unsigned hdr[2] = { opcode, len };
     memcpy(frame, hdr, 8);
     memcpy(frame + 8, payload, len);
-    while (__sync_lock_test_and_set(&g_write_lock, 1)) Sleep(1); // atomic, no import
     // Routine frames are not logged: synchronous log writes on every
     // presence update can disturb a long game session.
     // Overlapped write with completion wait, compatible with the read.
@@ -869,8 +869,9 @@ static int write_frame_to(HANDLE h, unsigned opcode, const char *payload) {
     ov.hEvent = ev;
     BOOL wok = ev && WriteFile(h, frame, 8 + len, &written, &ov);
     if (ev && !wok && GetLastError() == ERROR_IO_PENDING) {
-        WaitForSingleObject(ev, INFINITE);
-        wok = GetOverlappedResult(h, &ov, &written, 0);
+        if (WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0)
+            wok = GetOverlappedResult(h, &ov, &written, 0);
+        else { CancelIoEx(h, &ov); wok = 0; }
     }
     int ok = wok && written == 8 + len;
     if (!ok) g_last_write_error = GetLastError();
@@ -954,10 +955,6 @@ static int discord_connect(const char *client_id) {
         // Short timeout for each candidate pipe.
         if (!WaitNamedPipeA(path, 10)) {
             last_err = GetLastError();
-            snprintf(line, sizeof(line),
-                     "[Discord]   discord-ipc-%d: unavailable (Windows error %lu).",
-                     i, last_err);
-            log_line(line);
             continue;
         }
         // FILE_FLAG_OVERLAPPED allows simultaneous reading and writing.
@@ -1001,6 +998,7 @@ static int discord_connect(const char *client_id) {
         for (int w = 0; w < 30 && g_handshake_state == 0; w++) Sleep(100);
         if (g_handshake_state == 1) return 1;
         if (g_handshake_state == -1 || g_handshake_state == -2) {
+            g_reader_generation++;
             CancelIoEx(h, NULL);
             CloseHandle(h);
             g_pipe = INVALID_HANDLE_VALUE;
@@ -1662,12 +1660,22 @@ static void mkdir_p(const char *path) {
 }
 static int bytes_equal_file(const char *path, const unsigned char *bytes,
                             unsigned long len) {
-    long n = 0;
-    char *txt = read_file(path, &n);
-    if (!txt) return 0;
-    int eq = n == (long)len && memcmp(txt, bytes, len) == 0;
-    free(txt);
-    return eq;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    if (n != (long)len) { fclose(f); return 0; }
+    fseek(f, 0, SEEK_SET);
+    unsigned char buf[8192];
+    unsigned long done = 0;
+    while (done < len) {
+        unsigned long want = len - done > sizeof(buf) ? sizeof(buf) : len - done;
+        if (fread(buf, 1, want, f) != want ||
+            memcmp(buf, bytes + done, want) != 0) { fclose(f); return 0; }
+        done += want;
+    }
+    fclose(f);
+    return 1;
 }
 static int copy_file_bytes(const char *src, const char *dst) {
     long n = 0;
@@ -2269,13 +2277,17 @@ int main(int argc, char **argv) {
             printf("[Discord] Connection lost, retrying in 5 s...\n");
             last_connect_try = now_sec() - 10;
         }
-        if (!connected && now_sec() - last_connect_try >= 30) {
+        static int connect_backoff = 30;
+        if (!connected && now_sec() - last_connect_try >= connect_backoff) {
             last_connect_try = now_sec();
             connected = discord_connect(client_id);
-            if (!connected)
-                printf("[Discord] Retrying connection in 30 s...\n");
-            else
+            if (!connected) {
+                printf("[Discord] Retrying connection in %d s...\n", connect_backoff);
+                if (connect_backoff < 120) connect_backoff *= 2;
+            } else {
+                connect_backoff = 30;
                 printf("[Discord] Connected: presence will be sent as soon as the game is detected.\n");
+            }
         }
         if (!fresh) {
             if (session_start != 0) {
@@ -2309,6 +2321,7 @@ int main(int argc, char **argv) {
             }
             snprintf(g_status, sizeof(g_status), "%s",
                      connected ? L()->waiting_game : L()->waiting_both);
+            mini_log_flush();
             sleep_secs(5);
             continue;
         }
@@ -2334,7 +2347,7 @@ int main(int argc, char **argv) {
             snprintf(details, sizeof(details), "%s", cache_details);
             goto details_ready;
         }
-        resolve(st.x, st.y, &r);
+        if (!st.in_mission) resolve(st.x, st.y, &r);
         if (st.in_mission) {
             format_mission(L(), st.mission, st.chapter, details, sizeof(details));
         } else if (!strcmp(cfg.details_template, DEFAULT_DETAILS_TEMPLATE)) {
@@ -2401,7 +2414,7 @@ int main(int argc, char **argv) {
         }
         int changed = strcmp(activity, last_sent) != 0;
         // Periodic resend to cover a reconnection or a lost response.
-        if ((changed && now_sec() - last_send_ts >= 10) || now_sec() - last_send_ts >= 300) {
+        if ((changed && now_sec() - last_send_ts >= 20) || now_sec() - last_send_ts >= 600) {
             if (connected) {
                 static int send_logged = 0;
                 if (!send_logged) { send_logged = 1; printf("[Discord] Sending SET_ACTIVITY: %s\n", details); }
@@ -2415,6 +2428,7 @@ int main(int argc, char **argv) {
                 last_send_ts = now_sec();
             }
         }
+        mini_log_flush();
         sleep_secs(5);
     }
 #endif
