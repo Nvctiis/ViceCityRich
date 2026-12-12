@@ -796,10 +796,16 @@ static void handle_discord_frame(unsigned opcode, const char *payload) {
         return;
     }
     if (!strcmp(cmd, "SET_ACTIVITY")) {
-        snprintf(line, sizeof(line),
-                 "[Discord] Presence accepted by Discord (SET_ACTIVITY OK, nonce %s).",
-                 nonce[0] ? nonce : "?");
-        log_line(line);
+        // Routine success is not logged every time: over a long
+        // session that meant thousands of synchronous log writes.
+        static int ok_logged = 0;
+        if (!ok_logged) {
+            ok_logged = 1;
+            snprintf(line, sizeof(line),
+                     "[Discord] Presence accepted by Discord (SET_ACTIVITY OK, nonce %s).",
+                     nonce[0] ? nonce : "?");
+            log_line(line);
+        }
         g_activity_answered = 1;
         g_last_response_error = 0;
         g_response_count++;
@@ -816,11 +822,10 @@ static void handle_discord_frame(unsigned opcode, const char *payload) {
              cmd[0] ? cmd : "?", evt[0] ? evt : "-");
     log_line(line);
 }
-static int read_exact(HANDLE h, char *buf, unsigned n, unsigned *done_out) {
+static int read_exact(HANDLE h, HANDLE ev, char *buf, unsigned n, unsigned *done_out) {
     // Overlapped read: it does not block writes from the main thread.
     // The loop reassembles frames received in several chunks.
     unsigned done = 0;
-    HANDLE ev = CreateEventA(NULL, 1, 0, NULL);
     if (!ev) { if (done_out) *done_out = 0; return 0; }
     while (done < n) {
         OVERLAPPED ov;
@@ -833,13 +838,11 @@ static int read_exact(HANDLE h, char *buf, unsigned n, unsigned *done_out) {
             ok = GetOverlappedResult(h, &ov, &got, 0);
         }
         if (!ok || got == 0) {
-            CloseHandle(ev);
             if (done_out) *done_out = done;
             return 0;
         }
         done += got;
     }
-    CloseHandle(ev);
     if (done_out) *done_out = done;
     return 1;
 }
@@ -847,7 +850,9 @@ static unsigned long g_last_write_error = 0;
 static int write_frame_to(HANDLE h, unsigned opcode, const char *payload) {
     // Header and payload are written as a single block, under lock.
     unsigned len = (unsigned)strlen(payload); // UTF-8 bytes, not characters
-    char *frame = (char *)malloc(8 + len);
+    static char frame_buf[8192];
+    if (8 + len > sizeof(frame_buf)) return 0;
+    char *frame = frame_buf;
     if (!frame) { g_last_write_error = 0; return 0; }
     unsigned hdr[2] = { opcode, len };
     memcpy(frame, hdr, 8);
@@ -871,16 +876,8 @@ static int write_frame_to(HANDLE h, unsigned opcode, const char *payload) {
     }
     int ok = wok && written == 8 + len;
     if (!ok) g_last_write_error = GetLastError();
-    else {
-        char dline[256];
-        snprintf(dline, sizeof(dline),
-                 "[Discord] Frame written to the pipe (WriteFile complete, %lu bytes).",
-                 (unsigned long)written);
-        log_line(dline);
-    }
     if (ev) CloseHandle(ev);
     __sync_lock_release(&g_write_lock);
-    free(frame);
     return ok;
 }
 static int write_frame(unsigned opcode, const char *payload) {
@@ -892,11 +889,12 @@ static DWORD WINAPI reader_thread(LPVOID arg) {
     HANDLE h = ra->h;
     int generation = ra->generation;
     free(ra);
+    HANDLE ev = CreateEventA(NULL, 1, 0, NULL);
     // Continuously read Discord responses and PINGs.
     for (;;) {
         unsigned hdr[2];
         unsigned done = 0;
-        if (!read_exact(h, (char *)hdr, 8, &done)) {
+        if (!read_exact(h, ev, (char *)hdr, 8, &done)) {
             if (done)
                 log_line("[Discord] Pipe closed in the middle of a frame header "
                          "(partial frame): reader thread finished.");
@@ -917,7 +915,7 @@ static DWORD WINAPI reader_thread(LPVOID arg) {
             log_line("[Discord] Out of memory in the reader thread: finished.");
             break;
         }
-        if (len && !read_exact(h, payload, len, &done)) {
+        if (len && !read_exact(h, ev, payload, len, &done)) {
             char line[256];
             snprintf(line, sizeof(line),
                      "[Discord] Pipe closed in the middle of a frame (opcode %u, "
@@ -928,16 +926,6 @@ static DWORD WINAPI reader_thread(LPVOID arg) {
             break;
         }
         payload[len] = 0;
-        {
-            char line[1200];
-            char trunc[900];
-            unsigned tn = len < sizeof(trunc) - 1 ? len : (unsigned)sizeof(trunc) - 1;
-            memcpy(trunc, payload, tn); trunc[tn] = 0;
-            snprintf(line, sizeof(line),
-                     "[Discord] Frame received: opcode %u, length %u bytes, JSON: %s%s",
-                     opcode, len, trunc, len > tn ? "...(truncated)" : "");
-            log_line(line);
-        }
         if (opcode == 3) { // PING: reply PONG with the same payload
             log_line("[Discord] PING received, sending PONG.");
             if (!write_frame_to(h, 4, payload)) {
@@ -952,6 +940,7 @@ static DWORD WINAPI reader_thread(LPVOID arg) {
         }
         free(payload);
     }
+    if (ev) CloseHandle(ev);
     // Only the current generation's reader reports a disconnect.
     if (generation == g_reader_generation) {
         if (g_handshake_state == 1 || g_handshake_state == 0)

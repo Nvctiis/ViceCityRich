@@ -214,9 +214,14 @@ void mini_log_close(void) {
     }
 }
 void mini_log_write(const char *buf, int n) {
-    if (g_log_handle != INVALID_HANDLE_VALUE && n > 0) {
+    // Hard cap: a log must never grow without bound over a long
+    // session (synchronous writes, possibly into a synced folder).
+    static unsigned long long written = 0;
+    if (g_log_handle != INVALID_HANDLE_VALUE && n > 0 &&
+        written < 2ULL * 1024 * 1024) {
         DWORD put = 0;
         WriteFile(g_log_handle, buf, (DWORD)n, &put, NULL);
+        written += put;
     }
 }
 int printf(const char *fmt, ...) {

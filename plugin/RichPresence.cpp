@@ -137,6 +137,8 @@ static int readTicking() {
 
 static wchar_t g_logFile[MAX_PATH] = L"";
 static void logMissionChange(const char* sig) {
+    static int lines = 0;
+    if (++lines > 1000) return; // never grow without bound
     if (!g_logFile[0]) {
         wchar_t dir[MAX_PATH] = L"";
         wchar_t* path = nullptr;
