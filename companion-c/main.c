@@ -4,11 +4,16 @@
 // The executable embeds the RichPresence.asi plugin, ViceHook.dll and the
 // places database. It installs the plugin into Vodka's mods folder, reads
 // the state written locally by the plugin, then publishes the presence via
-// Discord's local IPC. No Discord token and no network access are used.
+// Discord's local IPC. No Discord token is used. Network access happens
+// only when the user clicks "Check for updates" in the tray menu (or
+// runs --update): one HTTPS request to the GitHub releases API, plus
+// the release archive download after confirmation. No telemetry and no
+// automatic update check, ever.
 //
 // Options:
 //   --console            show the diagnostic console
 //   --install            reinstall the plugin and ViceHook
+//   --update             check GitHub for a newer release and install it
 //   --detect-game        print the detected game folder and exit
 //   --game-path <path>   use this game folder instead of detection
 //   --uninstall          uninstall the plugin and ViceHook
@@ -34,6 +39,12 @@
 #include "embedded.h"
 #include "i18n.h"
 #include "embedded_vicehook.h"
+#include "update_util.h"
+
+// Current release. The manual update check compares it with the
+// latest GitHub release tag of Nvctiis/ViceCityRich.
+#define VCR_VERSION "1.3"
+#define VCR_VERSION_LABEL "V1.3"
 
 // Shared ViceCityRich Discord application. Users may override it in
 // their per-user config.ini with their own application and asset names.
@@ -1334,6 +1345,7 @@ static void init_language(const char *config_language) {
 static int g_console_mode = 0;
 static int normalize_vodka_path(const char *in, char *out, size_t cap);
 static volatile int g_tray_action = 0;
+static volatile int g_update_busy = 0;
 static char g_status[512] = "";
 static HWND g_tray_hwnd = NULL;
 #define WM_TRAYICON (WM_APP + 1)
@@ -1342,6 +1354,7 @@ static HWND g_tray_hwnd = NULL;
 #define ID_MENU_REINSTALL 1003
 #define ID_MENU_UNINSTALL 1004
 #define ID_MENU_QUIT 1005
+#define ID_MENU_UPDATE 1006
 #define ID_MENU_LANG_AUTO 2000
 #define ID_MENU_LANG_BASE 2001
 
@@ -1489,6 +1502,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             char status_line[640];
             unsigned short w_status[640], w_logs[128], w_reinstall[128];
             unsigned short w_uninstall[128], w_quit[128], w_lang[128], w_item[128];
+            unsigned short w_update[128];
             const char *status = g_status[0] ? g_status : L()->waiting_both;
             replace_all(L()->status, "{status}", status, status_line, sizeof(status_line));
             utf8_to_wide(status_line, w_status, 640);
@@ -1497,6 +1511,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             utf8_to_wide(L()->uninstall, w_uninstall, 128);
             utf8_to_wide(L()->quit, w_quit, 128);
             utf8_to_wide(L()->language, w_lang, 128);
+            utf8_to_wide(L()->update, w_update, 128);
             AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_MENU_STATUS, w_status);
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, ID_MENU_LOGS, w_logs);
@@ -1512,6 +1527,8 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             AppendMenuW(menu, MF_POPUP, (unsigned long long)(size_t)lang_menu, w_lang);
             AppendMenuW(menu, MF_STRING, ID_MENU_REINSTALL, w_reinstall);
+            AppendMenuW(menu, MF_STRING | (g_update_busy ? MF_GRAYED : 0),
+                        ID_MENU_UPDATE, w_update);
             AppendMenuW(menu, MF_STRING, ID_MENU_UNINSTALL, w_uninstall);
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, ID_MENU_QUIT, w_quit);
@@ -1533,6 +1550,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 g_tray_action = 2;
             return 0;
         case ID_MENU_QUIT: g_tray_action = 3; return 0;
+        case ID_MENU_UPDATE: if (!g_update_busy) g_tray_action = 4; return 0;
         default:
             if (LOWORD(wp) == ID_MENU_LANG_AUTO) {
                 save_language_choice("auto");
@@ -1594,6 +1612,409 @@ static void tray_start(void) {
     HANDLE th = CreateThread(NULL, 0, tray_thread, NULL, 0, NULL);
     if (th) CloseHandle(th);
     for (int i = 0; i < 20 && !g_tray_hwnd; i++) Sleep(50);
+}
+#endif
+
+
+// Manual update check
+// Runs only when the user clicks "Check for updates" in the tray menu
+// or passes --update. Nothing here runs on a timer or at startup, and
+// no telemetry is sent: the only requests are a GET to the GitHub
+// releases API and, after the user confirms, the release archive (and
+// its SHA256SUMS file when the release provides one).
+//
+// Flow: read the latest release of Nvctiis/ViceCityRich, compare its
+// tag with VCR_VERSION, download the .zip asset, verify its SHA-256
+// against the published SHA256SUMS asset when available, otherwise
+// against the digest GitHub reports for the asset, extract
+// GTA6RichPresence.exe next to the running executable, rename the
+// running executable to .old, move the new one into place and relaunch
+// it with --after-update. The new process waits for this one to exit
+// (single-instance mutex), deletes the .old file and reinstalls the
+// plugin through the normal startup path. Any failure before the
+// rename leaves the installation untouched.
+#ifdef _WIN32
+static int console_confirm(const char *question);
+typedef void *HINTERNET;
+__declspec(dllimport) HINTERNET __stdcall WinHttpOpen(const unsigned short *, DWORD, const unsigned short *, const unsigned short *, DWORD);
+__declspec(dllimport) HINTERNET __stdcall WinHttpConnect(HINTERNET, const unsigned short *, unsigned short, DWORD);
+__declspec(dllimport) HINTERNET __stdcall WinHttpOpenRequest(HINTERNET, const unsigned short *, const unsigned short *, const unsigned short *, const unsigned short *, const unsigned short **, DWORD);
+__declspec(dllimport) BOOL __stdcall WinHttpSendRequest(HINTERNET, const unsigned short *, DWORD, void *, DWORD, DWORD, unsigned long long);
+__declspec(dllimport) BOOL __stdcall WinHttpReceiveResponse(HINTERNET, void *);
+__declspec(dllimport) BOOL __stdcall WinHttpQueryHeaders(HINTERNET, DWORD, const unsigned short *, void *, DWORD *, DWORD *);
+__declspec(dllimport) BOOL __stdcall WinHttpReadData(HINTERNET, void *, DWORD, DWORD *);
+__declspec(dllimport) BOOL __stdcall WinHttpCloseHandle(HINTERNET);
+__declspec(dllimport) BOOL __stdcall WinHttpSetTimeouts(HINTERNET, int, int, int, int);
+#define WINHTTP_ACCESS_TYPE_DEFAULT_PROXY 0
+#define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
+#define WINHTTP_FLAG_SECURE 0x00800000UL
+#define WINHTTP_QUERY_STATUS_CODE 19
+#define WINHTTP_QUERY_FLAG_NUMBER 0x20000000UL
+#define UPDATE_API_URL "https://api.github.com/repos/Nvctiis/ViceCityRich/releases/latest"
+#define UPDATE_MAX_JSON (1024 * 1024)
+#define UPDATE_MAX_SUMS (256 * 1024)
+#define UPDATE_MAX_ZIP (64 * 1024 * 1024)
+
+// Download an https URL into memory (NUL-terminated). Returns NULL on
+// any failure; *out_len receives the byte count. Redirects are
+// followed by WinHTTP, except https-to-http downgrades, which it
+// refuses by default.
+static unsigned char *https_get(const char *url, size_t max_len, long *out_len) {
+    if (strncmp(url, "https://", 8)) return NULL;
+    const char *host_begin = url + 8;
+    const char *path_begin = strchr(host_begin, '/');
+    if (!path_begin || path_begin == host_begin) return NULL;
+    char host[256];
+    size_t host_len = (size_t)(path_begin - host_begin);
+    if (host_len >= sizeof(host)) return NULL;
+    memcpy(host, host_begin, host_len);
+    host[host_len] = 0;
+    // Only plain host names: no userinfo, no explicit port.
+    for (size_t i = 0; i < host_len; i++) {
+        char c = host[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '-'))
+            return NULL;
+    }
+    if (strlen(path_begin) > 2048) return NULL;
+    unsigned short w_agent[128], w_host[256], w_path[2200], w_get[8];
+    unsigned short w_headers[256];
+    utf8_to_wide("ViceCityRich/" VCR_VERSION
+                 " (+https://github.com/Nvctiis/ViceCityRich)",
+                 w_agent, 128);
+    utf8_to_wide(host, w_host, 256);
+    utf8_to_wide(path_begin, w_path, 2200);
+    utf8_to_wide("GET", w_get, 8);
+    utf8_to_wide("Accept: application/vnd.github+json\r\n"
+                 "X-GitHub-Api-Version: 2022-11-28\r\n", w_headers, 256);
+    HINTERNET session = WinHttpOpen(w_agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                    NULL, NULL, 0);
+    if (!session)
+        session = WinHttpOpen(w_agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                              NULL, NULL, 0);
+    if (!session) return NULL;
+    WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000);
+    HINTERNET connect = WinHttpConnect(session, w_host, 443, 0);
+    HINTERNET request = connect
+        ? WinHttpOpenRequest(connect, w_get, w_path, NULL, NULL, NULL,
+                             WINHTTP_FLAG_SECURE)
+        : NULL;
+    unsigned char *buf = NULL;
+    size_t len = 0, cap = 0;
+    DWORD status = 0, status_len = sizeof(status);
+    int ok = request &&
+             WinHttpSendRequest(request, w_headers, (DWORD)-1L,
+                                NULL, 0, 0, 0) &&
+             WinHttpReceiveResponse(request, NULL) &&
+             WinHttpQueryHeaders(request,
+                                 WINHTTP_QUERY_STATUS_CODE |
+                                     WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &status, &status_len, NULL) &&
+             status == 200;
+    if (ok) {
+        for (;;) {
+            if (len + 65536 + 1 > cap) {
+                size_t next = cap ? cap * 2 : 131072;
+                unsigned char *grown = (unsigned char *)realloc(buf, next);
+                if (!grown) { ok = 0; break; }
+                buf = grown; cap = next;
+            }
+            DWORD got = 0;
+            if (!WinHttpReadData(request, buf + len, 65536, &got)) {
+                ok = 0; break;
+            }
+            if (got == 0) break;
+            len += got;
+            if (len > max_len) { ok = 0; break; }
+        }
+    } else if (status) {
+        printf("[Update] HTTP %lu for %s.\n", (unsigned long)status, url);
+    }
+    if (request) WinHttpCloseHandle(request);
+    if (connect) WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
+    if (!ok) { free(buf); return NULL; }
+    buf[len] = 0;
+    if (out_len) *out_len = (long)len;
+    return buf;
+}
+
+typedef struct {
+    char name[256];
+    char url[1024];
+    char digest[128]; // "sha256:<hex>" as reported by GitHub, or empty
+} ReleaseAsset;
+
+// Parse the assets of a GitHub release reply. Each asset is located by
+// its browser_download_url; the name is the nearest "name" before it
+// (bounded by the previous asset) and the digest, when present, sits
+// between this asset's URL and the next one.
+static int parse_release_assets(const char *json, ReleaseAsset *assets,
+                                int max_assets) {
+    const char *p = strstr(json, "\"assets\"");
+    if (!p) return 0;
+    int count = 0;
+    const char *cursor = p;
+    while (count < max_assets) {
+        const char *url_key = strstr(cursor, "\"browser_download_url\"");
+        if (!url_key) break;
+        ReleaseAsset *a = &assets[count];
+        memset(a, 0, sizeof(*a));
+        if (!json_get_string(url_key, NULL, "browser_download_url",
+                             a->url, sizeof(a->url)))
+            break;
+        // Nearest preceding "name" since the previous asset.
+        const char *name_key = NULL, *scan = cursor;
+        while (1) {
+            const char *hit = strstr(scan, "\"name\"");
+            if (!hit || hit >= url_key) break;
+            name_key = hit;
+            scan = hit + 6;
+        }
+        if (!name_key ||
+            !json_get_string(name_key, url_key, "name",
+                             a->name, sizeof(a->name)))
+            break;
+        const char *next = strstr(url_key + 22, "\"browser_download_url\"");
+        json_get_string(url_key, next, "digest", a->digest, sizeof(a->digest));
+        count++;
+        cursor = url_key + 22;
+    }
+    return count;
+}
+static int asset_name_contains_ci(const char *name, const char *needle) {
+    size_t nl = strlen(name), ml = strlen(needle);
+    if (ml > nl) return 0;
+    for (size_t i = 0; i + ml <= nl; i++) {
+        size_t j = 0;
+        while (j < ml) {
+            char x = name[i + j], y = needle[j];
+            if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+            if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+            if (x != y) break;
+            j++;
+        }
+        if (j == ml) return 1;
+    }
+    return 0;
+}
+static void update_notify(const char *text) {
+    printf("[Update] %s\n", text);
+    if (g_tray_hwnd) tray_notify("GTA6RichPresence", text);
+    else if (!g_console_mode) info_dialog("GTA6RichPresence", text);
+}
+static void update_format(const char *tpl, const char *version,
+                          char *out, size_t cap) {
+    char tmp[1024];
+    replace_all(tpl, "{version}", version, tmp, sizeof(tmp));
+    replace_all(tmp, "{current}", VCR_VERSION_LABEL, out, cap);
+}
+
+// Returns 1 when a newer version was installed and relaunched, so the
+// caller must exit; 0 in every other case (up to date, declined or
+// failed, with the installation left untouched).
+static int run_update_check(void) {
+    g_update_busy = 1;
+    char msg[1024];
+    snprintf(g_status, sizeof(g_status), "%s", L()->update_checking);
+    printf("[Update] Checking %s (current %s)...\n",
+           UPDATE_API_URL, VCR_VERSION_LABEL);
+    long json_len = 0;
+    unsigned char *json = https_get(UPDATE_API_URL, UPDATE_MAX_JSON, &json_len);
+    if (!json) {
+        update_notify(L()->update_error);
+        g_update_busy = 0;
+        return 0;
+    }
+    char tag[64] = "";
+    ReleaseAsset assets[16];
+    int n_assets = parse_release_assets((const char *)json, assets, 16);
+    int have_tag = json_get_string((const char *)json, NULL, "tag_name",
+                                   tag, sizeof(tag));
+    free(json);
+    int tag_parts[4];
+    if (!have_tag || !version_parse(tag, tag_parts)) {
+        printf("[Update] Could not read the latest release tag.\n");
+        update_notify(L()->update_error);
+        g_update_busy = 0;
+        return 0;
+    }
+    printf("[Update] Latest release: %s (%d assets).\n", tag, n_assets);
+    if (version_compare(tag, VCR_VERSION) <= 0) {
+        update_format(L()->update_up_to_date, tag, msg, sizeof(msg));
+        update_notify(msg);
+        g_update_busy = 0;
+        return 0;
+    }
+    // Pick the release archive and the optional SHA256SUMS asset.
+    const ReleaseAsset *zip_asset = NULL, *sums_asset = NULL;
+    for (int i = 0; i < n_assets; i++) {
+        const char *name = assets[i].name;
+        size_t nl = strlen(name);
+        if (asset_name_contains_ci(name, "sha256sums"))
+            sums_asset = &assets[i];
+        else if (nl > 4 && asset_name_contains_ci(name + nl - 4, ".zip")) {
+            if (!zip_asset ||
+                asset_name_contains_ci(name, "GTA6RichPresence") ||
+                asset_name_contains_ci(name, "ViceCityRich"))
+                zip_asset = &assets[i];
+        }
+    }
+    if (!zip_asset) {
+        printf("[Update] No .zip asset in release %s.\n", tag);
+        update_notify(L()->update_error);
+        g_update_busy = 0;
+        return 0;
+    }
+    update_format(L()->update_available, tag, msg, sizeof(msg));
+    int confirmed = g_console_mode
+        ? console_confirm(msg)
+        : confirm_dialog("GTA6RichPresence", msg);
+    if (!confirmed) {
+        printf("[Update] Update to %s declined by the user.\n", tag);
+        g_update_busy = 0;
+        return 0;
+    }
+    update_format(L()->update_downloading, tag, msg, sizeof(msg));
+    snprintf(g_status, sizeof(g_status), "%s", msg);
+    update_notify(msg);
+    long zip_len = 0;
+    unsigned char *zip = https_get(zip_asset->url, UPDATE_MAX_ZIP, &zip_len);
+    if (!zip || zip_len < 1024) {
+        printf("[Update] Download of %s failed.\n", zip_asset->name);
+        free(zip);
+        update_notify(L()->update_error);
+        g_update_busy = 0;
+        return 0;
+    }
+    // Verify the archive before touching anything on disk. Preferred
+    // source: the SHA256SUMS asset published with the release.
+    // Fallback: the digest GitHub reports for the asset itself. With
+    // neither, refuse to install.
+    char expected[65] = "";
+    const char *expected_source = NULL;
+    if (sums_asset) {
+        long sums_len = 0;
+        unsigned char *sums = https_get(sums_asset->url, UPDATE_MAX_SUMS,
+                                        &sums_len);
+        if (sums) {
+            if (sha256sums_lookup((const char *)sums, zip_asset->name,
+                                  expected))
+                expected_source = "SHA256SUMS";
+            free(sums);
+        }
+    }
+    if (!expected[0] && !strncmp(zip_asset->digest, "sha256:", 7) &&
+        strlen(zip_asset->digest) == 7 + 64) {
+        memcpy(expected, zip_asset->digest + 7, 64);
+        expected[64] = 0;
+        expected_source = "GitHub asset digest";
+    }
+    char actual[65];
+    sha256_hex(zip, (size_t)zip_len, actual);
+    if (!expected[0] || !hex_equal_ci(expected, actual)) {
+        printf("[Update] SHA-256 verification failed for %s "
+               "(expected %s from %s, got %s). Nothing installed.\n",
+               zip_asset->name, expected[0] ? expected : "(none)",
+               expected_source ? expected_source : "no source", actual);
+        free(zip);
+        update_notify(L()->update_error);
+        g_update_busy = 0;
+        return 0;
+    }
+    printf("[Update] SHA-256 verified via %s: %s\n", expected_source, actual);
+    unsigned char *exe = (unsigned char *)malloc(UPDATE_MAX_ZIP);
+    long exe_len = exe ? zip_extract_basename(zip, (size_t)zip_len,
+                                              "GTA6RichPresence.exe",
+                                              exe, UPDATE_MAX_ZIP)
+                       : -1;
+    free(zip);
+    if (exe_len < 100000 || exe[0] != 'M' || exe[1] != 'Z') {
+        printf("[Update] GTA6RichPresence.exe not found in the archive.\n");
+        free(exe);
+        update_notify(L()->update_error);
+        g_update_busy = 0;
+        return 0;
+    }
+    // Stage the new executable next to the running one, then swap.
+    char self[1400], staged[1500], old[1500];
+    DWORD self_len = GetModuleFileNameA(NULL, self, sizeof(self));
+    if (!self_len || self_len >= sizeof(self)) {
+        free(exe);
+        update_notify(L()->update_error);
+        g_update_busy = 0;
+        return 0;
+    }
+    snprintf(staged, sizeof(staged), "%s.new", self);
+    snprintf(old, sizeof(old), "%s.old", self);
+    DeleteFileA(staged);
+    FILE *f = fopen(staged, "wb");
+    int staged_ok = f && fwrite(exe, 1, (size_t)exe_len, f) == (size_t)exe_len;
+    if (f) fclose(f);
+    free(exe);
+    if (!staged_ok) {
+        printf("[Update] Could not write %s (folder not writable?).\n", staged);
+        DeleteFileA(staged);
+        update_notify(L()->update_error);
+        g_update_busy = 0;
+        return 0;
+    }
+    SetFileAttributesA(old, FILE_ATTRIBUTE_NORMAL);
+    DeleteFileA(old);
+    if (file_exists(old))
+        snprintf(old, sizeof(old), "%s.old.%lu", self,
+                 (unsigned long)GetTickCount64());
+    if (!MoveFileExA(self, old, 0)) {
+        printf("[Update] Could not rename the running executable "
+               "(error %lu). Nothing changed.\n",
+               (unsigned long)GetLastError());
+        DeleteFileA(staged);
+        update_notify(L()->update_error);
+        g_update_busy = 0;
+        return 0;
+    }
+    if (!MoveFileExA(staged, self, 0)) {
+        printf("[Update] Could not move the new executable into place "
+               "(error %lu); restoring the previous one.\n",
+               (unsigned long)GetLastError());
+        MoveFileExA(old, self, 0);
+        DeleteFileA(staged);
+        update_notify(L()->update_error);
+        g_update_busy = 0;
+        return 0;
+    }
+    // Relaunch. The new process waits for the single-instance mutex,
+    // deletes the .old file and reinstalls the plugin at startup.
+    char cmdline[3200];
+    snprintf(cmdline, sizeof(cmdline), "\"%s\" --after-update \"%s\"",
+             self, old);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (!CreateProcessA(NULL, cmdline, NULL, NULL, 0, 0, NULL, NULL,
+                        &si, &pi)) {
+        printf("[Update] Could not relaunch %s (error %lu); "
+               "restoring the previous executable.\n",
+               self, (unsigned long)GetLastError());
+        char rejected[1500];
+        snprintf(rejected, sizeof(rejected), "%s.rejected", self);
+        DeleteFileA(rejected);
+        if (MoveFileExA(self, rejected, 0)) {
+            MoveFileExA(old, self, 0);
+            DeleteFileA(rejected);
+        }
+        update_notify(L()->update_error);
+        g_update_busy = 0;
+        return 0;
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    printf("[Update] %s installed; restarting.\n", tag);
+    mini_log_flush();
+    g_update_busy = 0;
+    return 1;
 }
 #endif
 
@@ -2118,8 +2539,17 @@ int main(int argc, char **argv) {
     // With no option, the program stays in the background with its icon
     // near the clock. Explicit options open the console.
     int explicit_mode = 0;
+    char after_update_old[1500] = "";
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--console")) g_console_mode = 1;
+        // Internal relaunch flag after a manual update: background
+        // mode, with the previous executable to clean up.
+        if (!strcmp(argv[i], "--after-update") && i + 1 < argc) {
+            snprintf(after_update_old, sizeof(after_update_old), "%s",
+                     argv[i + 1]);
+            i++;
+            continue;
+        }
         if (argv[i][0] == '-' && argv[i][1] == '-') explicit_mode = 1;
     }
     if (g_console_mode || explicit_mode) {
@@ -2134,17 +2564,38 @@ int main(int argc, char **argv) {
         snprintf(g_status, sizeof(g_status), "%s", L()->waiting_both);
     }
     if (!explicit_mode) {
-        HANDLE mutex = CreateMutexA(NULL, 0, "GTA6RichPresence-SingleInstance");
-        if (mutex && GetLastError() == 183) {
+        HANDLE mutex = NULL;
+        // After an update, the previous process is still exiting:
+        // wait for it to release the single-instance mutex.
+        for (int attempt = 0; attempt < 240; attempt++) {
+            mutex = CreateMutexA(NULL, 0, "GTA6RichPresence-SingleInstance");
+            if (!mutex || GetLastError() != 183) break;
+            CloseHandle(mutex);
+            mutex = NULL;
+            if (!after_update_old[0]) break;
+            Sleep(250);
+        }
+        if (!mutex) {
             printf("[Background] GTA6RichPresence is already running in the background, near the clock.\n");
             info_dialog("GTA6RichPresence", L()->already);
             return 0;
+        }
+        if (!after_update_old[0]) {
+            // Leftover from an interrupted earlier update, if any.
+            char self[1400], stale[1500];
+            DWORD n = GetModuleFileNameA(NULL, self, sizeof(self));
+            if (n && n < sizeof(self)) {
+                snprintf(stale, sizeof(stale), "%s.old", self);
+                SetFileAttributesA(stale, FILE_ATTRIBUTE_NORMAL);
+                if (DeleteFileA(stale))
+                    printf("[Update] Removed leftover %s.\n", stale);
+            }
         }
         tray_start();
     }
     unsigned long long t0 = mini_tick_ms();
 #endif
-    printf("GTA VI Rich Presence: starting.\n");
+    printf("GTA VI Rich Presence %s: starting.\n", VCR_VERSION_LABEL);
 #ifdef _WIN32
     printf("[Startup] Loading places... (%llu ms)\n", mini_tick_ms() - t0);
 #endif
@@ -2210,6 +2661,20 @@ int main(int argc, char **argv) {
         return run_test_discord(client_id);
     if (argc >= 2 && !strcmp(argv[1], "--uninstall"))
         return uninstall_all();
+    if (argc >= 2 && !strcmp(argv[1], "--update")) {
+        // Hold the single-instance mutex so a relaunched updated
+        // process waits for this one, and refuse to swap the
+        // executable under a running background instance.
+        HANDLE mutex = CreateMutexA(NULL, 0,
+                                    "GTA6RichPresence-SingleInstance");
+        if (mutex && GetLastError() == 183) {
+            printf("[Update] GTA6RichPresence is already running: use "
+                   "\"Check for updates\" in its tray menu instead.\n");
+            return 1;
+        }
+        run_update_check();
+        return 0;
+    }
     if (argc >= 2 && (!strcmp(argv[1], "--install") ||
                       !strcmp(argv[1], "--reinstall"))) {
         ensure_installed(1);
@@ -2230,6 +2695,22 @@ int main(int argc, char **argv) {
         printf("[Installation] First launch: automatic installation into Vodka...\n");
         if (ensure_installed(0) && !g_console_mode)
             tray_notify(L()->installed_title, L()->installed_text);
+    }
+    if (after_update_old[0]) {
+        // The plugin was reinstalled by the startup path above; now
+        // remove the previous executable and tell the user.
+        int removed = 0;
+        for (int attempt = 0; attempt < 20 && !removed; attempt++) {
+            SetFileAttributesA(after_update_old, FILE_ATTRIBUTE_NORMAL);
+            removed = DeleteFileA(after_update_old);
+            if (!removed) Sleep(250);
+        }
+        printf("[Update] Previous executable %s %s.\n", after_update_old,
+               removed ? "deleted" : "could not be deleted yet");
+        char done_msg[1024];
+        update_format(L()->update_done, VCR_VERSION_LABEL,
+                      done_msg, sizeof(done_msg));
+        tray_notify("GTA6RichPresence", done_msg);
     }
     char spath[1200];
     state_path(spath, sizeof(spath));
@@ -2258,6 +2739,14 @@ int main(int argc, char **argv) {
             if (connected) discord_set_activity("null");
             tray_remove();
             return 0;
+        } else if (g_tray_action == 4) {
+            g_tray_action = 0;
+            printf("[Background] Update check requested from the tray menu.\n");
+            if (run_update_check()) {
+                if (connected) discord_set_activity("null");
+                tray_remove();
+                return 0;
+            }
         }
         State st;
         memset(&st, 0, sizeof(st));

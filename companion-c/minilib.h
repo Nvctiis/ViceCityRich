@@ -68,6 +68,23 @@ __declspec(dllimport) BOOL __stdcall GetOverlappedResult(HANDLE, OVERLAPPED *, D
 __declspec(dllimport) BOOL __stdcall CancelIoEx(HANDLE, OVERLAPPED *);
 __declspec(dllimport) BOOL __stdcall DeleteFileA(const char *);
 __declspec(dllimport) BOOL __stdcall MoveFileA(const char *, const char *);
+__declspec(dllimport) BOOL __stdcall MoveFileExA(const char *, const char *, DWORD);
+__declspec(dllimport) BOOL __stdcall SetFileAttributesA(const char *, DWORD);
+#define MOVEFILE_REPLACE_EXISTING 0x1UL
+#define FILE_ATTRIBUTE_READONLY 0x1UL
+typedef struct {
+    DWORD cb; char *lpReserved, *lpDesktop, *lpTitle;
+    DWORD dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars;
+    DWORD dwFillAttribute, dwFlags;
+    unsigned short wShowWindow, cbReserved2;
+    unsigned char *lpReserved2;
+    HANDLE hStdInput, hStdOutput, hStdError;
+} STARTUPINFOA;
+typedef struct {
+    HANDLE hProcess, hThread;
+    DWORD dwProcessId, dwThreadId;
+} PROCESS_INFORMATION;
+__declspec(dllimport) BOOL __stdcall CreateProcessA(const char *, char *, void *, void *, BOOL, DWORD, void *, const char *, STARTUPINFOA *, PROCESS_INFORMATION *);
 __declspec(dllimport) BOOL __stdcall RemoveDirectoryA(const char *);
 __declspec(dllimport) DWORD __stdcall GetFileAttributesA(const char *);
 typedef struct {
