@@ -2,14 +2,14 @@
 
 Discord Rich Presence for **Grand Theft Auto VI** running under Vodka on Windows 10/11.
 
-Your Discord profile shows either where you are in Leonida or the name of your current mission, along with whether you are playing as Jason or Lucia — in the language selected in-game.
+Your Discord profile shows either where you are in Leonida or your current mission, along with whether you are playing as Jason or Lucia — in the language selected in-game.
 
 > **Grand Theft Auto VI**
 > Wandering around Vice City, Tennis Courts
 >
 > or, during a mission:
 >
-> What's in the Bag?
+> On a mission: What's in the Bag?
 
 ## Install
 

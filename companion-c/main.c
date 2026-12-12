@@ -486,7 +486,7 @@ static void format_mission(const Lang *lang, const char *mission, int chapter,
                            char *out, size_t cap) {
     (void)chapter;
     if (!mission || !*mission) { snprintf(out, cap, "%s", lang->mission_only); return; }
-    snprintf(out, cap, "%s", mission);
+    replace_all(lang->mission, "{mission}", mission, out, cap);
 }
 
 // Small image hover text: always in English, whatever the game
