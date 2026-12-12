@@ -1,0 +1,34 @@
+# Local builds and releases
+/build/
+/dist/
+/dist-*/
+/dist-zip/
+*.zip
+*.exe
+*.asi
+*.pdb
+*.res
+/companion-c/embedded.h
+/companion-c/embedded_vicehook.h
+
+# Old prototypes and local analyses
+/companion/
+/build-fix/
+/analysis-vodka/
+/Install.*
+/Uninstall.*
+/build-windows.bat
+
+# Artwork working files
+/assets/*
+!/assets/discord/
+!/assets/discord/*.png
+
+# Miscellaneous
+.DS_Store
+Thumbs.db
+*.log
+/ViceHook.dll
+/config.ini
+/missions/
+/local-archive/
