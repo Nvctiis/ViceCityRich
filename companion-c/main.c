@@ -484,22 +484,9 @@ static void format_roaming(const Lang *lang, const Resolved *r, char *out, size_
 }
 static void format_mission(const Lang *lang, const char *mission, int chapter,
                            char *out, size_t cap) {
+    (void)chapter;
     if (!mission || !*mission) { snprintf(out, cap, "%s", lang->mission_only); return; }
-    char tmp[512], num[16];
-    replace_all(lang->mission_named, "{mission}", mission, tmp, sizeof(tmp));
-    replace_all(tmp, "{chapter}", lang->chapter, out, cap);
-    snprintf(num, sizeof(num), "%d", chapter);
-    replace_all(out, "{n}", chapter > 0 ? num : "", tmp, sizeof(tmp));
-    snprintf(out, cap, "%s", tmp);
-    if (chapter <= 0) {
-        // Remove the chapter parenthesis that became empty or incomplete.
-        char *open = strrchr(out, '(');
-        if (!open) open = strstr(out, "\xef\xbc\x88");
-        if (open) {
-            while (open > out && open[-1] == ' ') open--;
-            *open = 0;
-        }
-    }
+    snprintf(out, cap, "%s", mission);
 }
 
 // Small image hover text: always in English, whatever the game
@@ -637,7 +624,8 @@ static void build_test_activity(int step, long long start_sec, char *out, size_t
                  "\"large_text\":\"Grand Theft Auto VI\","
                  "\"small_image\":\"jason_vc\",\"small_text\":\"%s\"}",
                  hover_esc);
-        build_activity(roaming, mission_line, start_sec, assets, out, cap);
+        (void)roaming;
+        build_activity(mission_line, "", start_sec, assets, out, cap);
     }
 }
 
@@ -2137,9 +2125,11 @@ int main(int argc, char **argv) {
             printf("In game: %s (fresh state.json, %lld s old).\n", st.character, age);
         }
         Resolved r;
-        char tmp[1024], tmp2[1024], details[1024], mission_line[512] = "";
+        char tmp[1024], tmp2[1024], details[1024];
         resolve(st.x, st.y, &r);
-        if (!strcmp(cfg.details_template, DEFAULT_DETAILS_TEMPLATE)) {
+        if (st.in_mission) {
+            format_mission(L(), st.mission, st.chapter, details, sizeof(details));
+        } else if (!strcmp(cfg.details_template, DEFAULT_DETAILS_TEMPLATE)) {
             format_roaming(L(), &r, details, sizeof(details));
         } else {
             char place_phrase[512];
@@ -2150,8 +2140,6 @@ int main(int argc, char **argv) {
             replace_all(tmp, "{landmark}", r.landmark, tmp2, sizeof(tmp2));
             replace_all(tmp2, "{place}", r.place, details, sizeof(details));
         }
-        if (st.in_mission)
-            format_mission(L(), st.mission, st.chapter, mission_line, sizeof(mission_line));
         const char *small = cfg.small_unknown, *small_name = "";
         if (!strcmp(st.character, "jason")) { small = cfg.small_jason; small_name = "Jason"; }
         else if (!strcmp(st.character, "lucia")) { small = cfg.small_lucia; small_name = "Lucia"; }
@@ -2184,11 +2172,10 @@ int main(int argc, char **argv) {
             }
             if (parts[0]) snprintf(assets, sizeof(assets), ",\"assets\":{%s}", parts);
         }
-        snprintf(g_status, sizeof(g_status), "%s: %s, %s%s%s",
-                 L()->in_game, small_name[0] ? small_name : st.character, details,
-                 mission_line[0] ? " — " : "", mission_line);
+        snprintf(g_status, sizeof(g_status), "%s: %s, %s",
+                 L()->in_game, small_name[0] ? small_name : st.character, details);
         char activity[4096];
-        build_activity(details, mission_line, session_start, assets, activity, sizeof(activity));
+        build_activity(details, "", session_start, assets, activity, sizeof(activity));
         if (connected && g_last_activity_sent && !g_activity_answered &&
             !g_activity_timeout_logged && now_sec() - g_last_activity_sent >= 5) {
             g_activity_timeout_logged = 1;
