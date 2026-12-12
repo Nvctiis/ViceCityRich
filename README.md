@@ -13,20 +13,23 @@ Your Discord profile shows either where you are in Leonida or your current missi
 
 ## Install
 
-1. Download the latest release and extract it.
+1. Download the V1 release and extract it anywhere.
 2. Double-click `GTA6RichPresence.exe`.
 3. Open Discord, launch the game under Vodka, and play.
 
-On first launch the program finds Vodka and installs its plugin automatically. It then runs in the background, with only an icon by the clock. Right-click that icon for status, language, logs, reinstall, uninstall and quit.
+On first launch the program detects your game installation automatically — any drive, any folder — and installs its plugin. Detection checks, in order: your configured path, the running game process, the previously used path, the folder next to the executable, common user folders, then every fixed or removable drive. If nothing is found, it simply asks you to paste the game folder path once and remembers it.
 
-**Requirements:** Windows 10 or 11, Discord desktop client, GTA VI under Vodka.
+It then runs in the background, with only an icon by the clock. Right-click that icon for status, language, logs, reinstall, uninstall and quit.
+
+**Requirements:** Windows 10 or 11, Discord desktop client (stable, Canary or PTB), GTA VI under Vodka. An existing ViceHook installation is kept as-is; the bundled copy is only installed when ViceHook is missing.
 
 ## Good to know
 
-- Works in all 13 game languages, detected automatically.
+- Works in all 13 game languages, detected automatically from the game, then Windows.
 - Read-only: no menu, no Discord token, nothing written to the game.
 - Logs are saved in `Documents\ViceCityRich`.
-- No configuration needed. See `config.example.ini` only if you want to customise it.
+- Each Windows account gets its own configuration in `%LOCALAPPDATA%\GTA6RichPresence\config.ini`, created on first launch. No configuration is needed: the shared ViceCityRich Discord application and artwork are used by default, and you can set your own `client_id` and asset names there if you prefer. See `config.example.ini`.
+- Useful options: `--detect-game` prints the detected game folder, `--game-path <path>` forces a folder, `--install` and `--uninstall` manage the plugin.
 
 ## Build
 

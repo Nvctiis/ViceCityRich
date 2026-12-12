@@ -9,6 +9,8 @@
 // Options:
 //   --console            show the diagnostic console
 //   --install            reinstall the plugin and ViceHook
+//   --detect-game        print the detected game folder and exit
+//   --game-path <path>   use this game folder instead of detection
 //   --uninstall          uninstall the plugin and ViceHook
 //   --test-discord       check the Rich Presence connection in four steps
 //   --place <x> <y> [code]  show the place, in the requested language
@@ -33,9 +35,13 @@
 #include "i18n.h"
 #include "embedded_vicehook.h"
 
-static const char *OFFICIAL_CLIENT_ID = "1445160676522856458";
+// Shared ViceCityRich Discord application. Users may override it in
+// their per-user config.ini with their own application and asset names.
+static const char *DEFAULT_CLIENT_ID = "1581278378303033465";
 // Default details template: when config.ini holds this exact value, the
 // localized roaming phrase from i18n.h is used instead.
+static int g_discord_pipe = -1;
+static char g_config_game_path[1200] = "";
 static const char *DEFAULT_DETAILS_TEMPLATE = "Wandering around {place_phrase}";
 
 // Utilities
@@ -137,6 +143,8 @@ typedef struct {
     int small_text;
     char details_template[512];
     char language[32];
+    char game_path[1200];
+    int discord_pipe; // -1 automatic, otherwise 0-9
 } Config;
 
 static void trim(char *s) {
@@ -148,25 +156,7 @@ static void trim(char *s) {
 }
 static void set_str(char *dst, size_t cap, const char *v) { snprintf(dst, cap, "%s", v); }
 
-static Config load_config(void) {
-    Config c;
-    memset(&c, 0, sizeof(c));
-    set_str(c.client_id, sizeof(c.client_id), "1581278378303033465");
-    set_str(c.large_image, sizeof(c.large_image), "gta6_cover");
-    set_str(c.large_text, sizeof(c.large_text), "Grand Theft Auto VI");
-    set_str(c.small_jason, sizeof(c.small_jason), "jason_vc");
-    set_str(c.small_lucia, sizeof(c.small_lucia), "lucia_vc");
-    set_str(c.small_both, sizeof(c.small_both), "both_vc");
-    c.small_text = 1;
-    set_str(c.details_template, sizeof(c.details_template),
-            DEFAULT_DETAILS_TEMPLATE);
-    set_str(c.language, sizeof(c.language), "auto");
-
-    char dir[1024], path[1200];
-    exe_dir(dir, sizeof(dir));
-    snprintf(path, sizeof(path), "%s\\config.ini", dir);
-    char *txt = read_file(path, NULL);
-    if (!txt) return c;
+static void apply_config_text(Config *c, char *txt) {
     char *save = NULL;
     for (char *line = strtok_r(txt, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         trim(line);
@@ -176,19 +166,85 @@ static Config load_config(void) {
         *eq = 0;
         char *k = line, *v = eq + 1;
         trim(k); trim(v);
-        if (!strcmp(k, "client_id")) set_str(c.client_id, sizeof(c.client_id), v);
-        else if (!strcmp(k, "large_image")) set_str(c.large_image, sizeof(c.large_image), v);
-        else if (!strcmp(k, "large_text")) set_str(c.large_text, sizeof(c.large_text), v);
-        else if (!strcmp(k, "small_jason")) set_str(c.small_jason, sizeof(c.small_jason), v);
-        else if (!strcmp(k, "small_lucia")) set_str(c.small_lucia, sizeof(c.small_lucia), v);
-        else if (!strcmp(k, "small_both")) set_str(c.small_both, sizeof(c.small_both), v);
-        else if (!strcmp(k, "small_unknown")) set_str(c.small_unknown, sizeof(c.small_unknown), v);
-        else if (!strcmp(k, "small_text")) c.small_text = strcmp(v, "off") && strcmp(v, "0");
-        else if (!strcmp(k, "details_template")) set_str(c.details_template, sizeof(c.details_template), v);
-        else if (!strcmp(k, "language")) set_str(c.language, sizeof(c.language), v);
+        if (!strcmp(k, "client_id")) set_str(c->client_id, sizeof(c->client_id), v);
+        else if (!strcmp(k, "large_image")) set_str(c->large_image, sizeof(c->large_image), v);
+        else if (!strcmp(k, "large_text")) set_str(c->large_text, sizeof(c->large_text), v);
+        else if (!strcmp(k, "small_jason")) set_str(c->small_jason, sizeof(c->small_jason), v);
+        else if (!strcmp(k, "small_lucia")) set_str(c->small_lucia, sizeof(c->small_lucia), v);
+        else if (!strcmp(k, "small_both")) set_str(c->small_both, sizeof(c->small_both), v);
+        else if (!strcmp(k, "small_unknown")) set_str(c->small_unknown, sizeof(c->small_unknown), v);
+        else if (!strcmp(k, "small_text")) c->small_text = strcmp(v, "off") && strcmp(v, "0");
+        else if (!strcmp(k, "details_template")) set_str(c->details_template, sizeof(c->details_template), v);
+        else if (!strcmp(k, "language")) set_str(c->language, sizeof(c->language), v);
+        else if (!strcmp(k, "game_path") || !strcmp(k, "vodka_path"))
+            set_str(c->game_path, sizeof(c->game_path), v);
+        else if (!strcmp(k, "discord_pipe")) {
+            if (!strcmp(v, "auto") || !*v) c->discord_pipe = -1;
+            else if (v[0] >= '0' && v[0] <= '9' && !v[1]) c->discord_pipe = v[0] - '0';
+        }
     }
-    // Old default image keys: the new keys force Discord to fetch the
-    // current artwork instead of using its cache.
+}
+static void ensure_user_config(void) {
+    char dir[1024], path[1200];
+    state_dir(dir, sizeof(dir));
+#ifdef _WIN32
+    CreateDirectoryA(dir, NULL);
+#endif
+    snprintf(path, sizeof(path), "%s\\config.ini", dir);
+    if (file_exists(path)) return;
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fputs("; ViceCityRich per-user configuration.\n"
+          "; Leave client_id empty for the shared ViceCityRich Discord application.\n"
+          "; Set your own client_id and asset names to use your own application.\n"
+          "client_id=\n"
+          "large_image=gta6_cover\n"
+          "large_text=Grand Theft Auto VI\n"
+          "small_jason=jason_vc\n"
+          "small_lucia=lucia_vc\n"
+          "small_both=both_vc\n"
+          "small_unknown=\n"
+          "small_text=on\n"
+          "; auto follows the game, then Windows. Or: en fr it de es-ES es-MX\n"
+          "; pt-BR ja ko pl ru zh-CN zh-TW\n"
+          "language=auto\n"
+          "; Optional explicit game folder. Empty means automatic detection.\n"
+          "game_path=\n"
+          "; Discord desktop variants share discord-ipc pipes. auto tries 0-9;\n"
+          "; set 0-9 only when several Discord clients run at once.\n"
+          "discord_pipe=auto\n"
+          "details_template=Wandering around {place_phrase}\n", f);
+    fclose(f);
+}
+static Config load_config(void) {
+    Config c;
+    memset(&c, 0, sizeof(c));
+    c.client_id[0] = 0; // empty = shared application, never forced
+    set_str(c.large_image, sizeof(c.large_image), "gta6_cover");
+    set_str(c.large_text, sizeof(c.large_text), "Grand Theft Auto VI");
+    set_str(c.small_jason, sizeof(c.small_jason), "jason_vc");
+    set_str(c.small_lucia, sizeof(c.small_lucia), "lucia_vc");
+    set_str(c.small_both, sizeof(c.small_both), "both_vc");
+    c.small_text = 1;
+    c.discord_pipe = -1;
+    set_str(c.details_template, sizeof(c.details_template),
+            DEFAULT_DETAILS_TEMPLATE);
+    set_str(c.language, sizeof(c.language), "auto");
+
+    // Portable config next to the executable first, then the per-user
+    // config in LocalAppData overrides it. This keeps every Windows
+    // account independent even when the executable folder is shared.
+    char dir[1024], path[1200];
+    exe_dir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s\\config.ini", dir);
+    char *txt = read_file(path, NULL);
+    if (txt) { apply_config_text(&c, txt); free(txt); }
+    ensure_user_config();
+    state_dir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s\\config.ini", dir);
+    txt = read_file(path, NULL);
+    if (txt) { apply_config_text(&c, txt); free(txt); }
+
     if (!strcmp(c.large_image, "gta6"))
         set_str(c.large_image, sizeof(c.large_image), "gta6_cover");
     if (!strcmp(c.small_jason, "jason"))
@@ -199,7 +255,6 @@ static Config load_config(void) {
         set_str(c.large_text, sizeof(c.large_text), "Grand Theft Auto VI");
     if (!strcmp(c.small_both, "both"))
         set_str(c.small_both, sizeof(c.small_both), "both_vc");
-    free(txt);
     return c;
 }
 
@@ -886,7 +941,9 @@ static int discord_connect(const char *client_id) {
     char line[1024];
     log_line("[Discord] Looking for IPC pipe discord-ipc-0 to discord-ipc-9...");
     unsigned long last_err = 0;
-    for (int i = 0; i < 10; i++) {
+    int first_pipe = g_discord_pipe >= 0 ? g_discord_pipe : 0;
+    int last_pipe = g_discord_pipe >= 0 ? g_discord_pipe : 9;
+    for (int i = first_pipe; i <= last_pipe; i++) {
         char path[64];
         snprintf(path, sizeof(path), "\\\\.\\pipe\\discord-ipc-%d", i);
         // Short timeout for each candidate pipe.
@@ -1567,8 +1624,11 @@ static int normalize_vodka_path(const char *in, char *out, size_t cap) {
     strip_quotes_trim(tmp);
     if (!tmp[0]) return 0;
     for (char *p = tmp; *p; p++) if (*p == '/') *p = '\\';
-    if (ends_with_ci(tmp, "\\vodka.exe")) tmp[strlen(tmp) - 10] = 0;
-    else if (ends_with_ci(tmp, "\\mods")) tmp[strlen(tmp) - 5] = 0;
+    const char *exes[] = { "\\vodka.exe", "\\vodka-launcher.exe",
+                           "\\larp.exe", "\\larpcity.exe", NULL };
+    for (int i = 0; exes[i]; i++)
+        if (ends_with_ci(tmp, exes[i])) { tmp[strlen(tmp) - strlen(exes[i])] = 0; break; }
+    if (ends_with_ci(tmp, "\\mods")) tmp[strlen(tmp) - 5] = 0;
     strip_quotes_trim(tmp);
     if (!tmp[0]) return 0;
     snprintf(out, cap, "%s", tmp);
@@ -1673,12 +1733,21 @@ static void remember_vodka(const char *vodka) {
     FILE *f = fopen(pf, "wb");
     if (f) { fputs(vodka, f); fputs("\n", f); fclose(f); }
 }
+static int valid_game_dir(const char *dir) {
+    const char *markers[] = { "\\vodka.exe", "\\vodka-launcher.exe",
+        "\\mods\\ViceHook.dll", "\\mods\\RichPresence.asi", NULL };
+    for (int i = 0; markers[i]; i++) {
+        char path[1500];
+        snprintf(path, sizeof(path), "%s%s", dir, markers[i]);
+        if (file_exists(path)) return 1;
+    }
+    return 0;
+}
 #ifdef _WIN32
+static int g_search_budget;
 static int search_vodka_rec(const char *dir, int depth, char *out, size_t cap) {
-    char exe[1400];
-    snprintf(exe, sizeof(exe), "%s\\vodka.exe", dir);
-    if (file_exists(exe)) { snprintf(out, cap, "%s", dir); return 1; }
-    if (depth <= 0) return 0;
+    if (valid_game_dir(dir)) { snprintf(out, cap, "%s", dir); return 1; }
+    if (depth <= 0 || g_search_budget <= 0) return 0;
     char pat[1400];
     snprintf(pat, sizeof(pat), "%s\\*", dir);
     WIN32_FIND_DATAA fd;
@@ -1686,10 +1755,13 @@ static int search_vodka_rec(const char *dir, int depth, char *out, size_t cap) {
     if (h == INVALID_HANDLE_VALUE) return 0;
     int found = 0;
     do {
+        if (g_search_budget-- <= 0) break;
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
         if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
         if (!strcmp(fd.cFileName, "Windows") || !strcmp(fd.cFileName, "AppData") ||
-            !strcmp(fd.cFileName, "$Recycle.Bin") || !strcmp(fd.cFileName, "System Volume Information"))
+            !strcmp(fd.cFileName, "$Recycle.Bin") ||
+            !strcmp(fd.cFileName, "System Volume Information") ||
+            !strcmp(fd.cFileName, "ProgramData"))
             continue;
         char sub[1400];
         snprintf(sub, sizeof(sub), "%s\\%s", dir, fd.cFileName);
@@ -1698,51 +1770,137 @@ static int search_vodka_rec(const char *dir, int depth, char *out, size_t cap) {
     FindClose(h);
     return found;
 }
+static int detect_running_game(char *out, size_t cap) {
+    // A running Vodka/Larp process gives the exact installation path,
+    // whatever drive or folder name the user chose.
+    HANDLE snap = CreateToolhelp32Snapshot(0x2, 0); // TH32CS_SNAPPROCESS
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32A pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+    typedef BOOL (__stdcall *Process32Fn)(HANDLE, PROCESSENTRY32A *);
+    HANDLE kernel32 = GetModuleHandleA("kernel32.dll");
+    Process32Fn process_first = kernel32
+        ? (Process32Fn)GetProcAddress(kernel32, "Process32First") : NULL;
+    Process32Fn process_next = kernel32
+        ? (Process32Fn)GetProcAddress(kernel32, "Process32Next") : NULL;
+    if (!process_first || !process_next) { CloseHandle(snap); return 0; }
+    int found = 0;
+    if (process_first(snap, &pe)) {
+        do {
+            if (strcmp(pe.szExeFile, "vodka.exe") &&
+                strcmp(pe.szExeFile, "vodka-launcher.exe") &&
+                strcmp(pe.szExeFile, "larp.exe") &&
+                strcmp(pe.szExeFile, "larpcity.exe"))
+                continue;
+            HANDLE proc = OpenProcess(0x1000, 0, pe.th32ProcessID);
+            if (!proc) continue;
+            char path[1400];
+            DWORD n = sizeof(path);
+            if (QueryFullProcessImageNameA(proc, 0, path, &n) &&
+                normalize_vodka_path(path, out, cap) && valid_game_dir(out))
+                found = 1;
+            CloseHandle(proc);
+            if (found) break;
+        } while (process_next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
 #endif
+static int try_candidate(const char *candidate, const char *source,
+                         char *out, size_t cap) {
+    char normalized[1200];
+    if (!candidate || !normalize_vodka_path(candidate, normalized,
+                                            sizeof(normalized)))
+        return 0;
+    if (!valid_game_dir(normalized)) return 0;
+    snprintf(out, cap, "%s", normalized);
+    printf("[Installation] Game detected (%s): %s\n", source, out);
+    return 1;
+}
 static int detect_vodka(char *out, size_t cap) {
-    if (remembered_vodka(out, cap)) {
-        printf("[Installation] Vodka found (saved path): %s\n", out);
+    // 1. Explicit per-user configuration or --game-path.
+    if (try_candidate(g_config_game_path, "configuration", out, cap)) return 1;
+#ifdef _WIN32
+    // 2. Running process: exact path for any installation layout.
+    if (detect_running_game(out, cap)) {
+        printf("[Installation] Game detected (running process): %s\n", out);
         return 1;
     }
-    const char *fixed[] = {
-        "G:\\Games\\Vodka", "C:\\Games\\Vodka", "D:\\Games\\Vodka",
-        "E:\\Games\\Vodka", "F:\\Games\\Vodka", "G:\\Vodka", "C:\\Vodka",
-        "D:\\Vodka", NULL
-    };
-    for (int i = 0; fixed[i]; i++) {
-        char exe[1400];
-        snprintf(exe, sizeof(exe), "%s\\vodka.exe", fixed[i]);
-        if (file_exists(exe)) {
-            snprintf(out, cap, "%s", fixed[i]);
-            printf("[Installation] Vodka detected: %s\n", out);
-            return 1;
+#endif
+    // 3. Path remembered from a previous successful installation.
+    if (remembered_vodka(out, cap) && valid_game_dir(out)) {
+        printf("[Installation] Game found (saved path): %s\n", out);
+        return 1;
+    }
+    // 4. Next to this executable, or one level above it.
+    {
+        char dir[1200], parent[1200];
+        exe_dir(dir, sizeof(dir));
+        if (try_candidate(dir, "next to ViceCityRich", out, cap)) return 1;
+        snprintf(parent, sizeof(parent), "%s", dir);
+        char *slash = strrchr(parent, '\\');
+        if (slash && slash != parent) {
+            *slash = 0;
+            if (try_candidate(parent, "parent folder", out, cap)) return 1;
         }
     }
 #ifdef _WIN32
-    const char *envs[] = { "USERPROFILE", "LOCALAPPDATA", NULL };
+    // 5. Common user locations, searched a few levels deep. This covers
+    // Desktop, Downloads, Documents and per-user game folders.
+    const char *envs[] = { "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+                           "PUBLIC", "ProgramFiles", "ProgramFiles(x86)", NULL };
     const char *subs[] = { "", "\\Desktop", "\\Downloads", "\\Documents",
-                           "\\Games", NULL };
+                           "\\Games", "\\Game", NULL };
     for (int e = 0; envs[e]; e++) {
         const char *base = getenv(envs[e]);
         if (!base || !*base) continue;
         char base_copy[1024];
         snprintf(base_copy, sizeof(base_copy), "%s", base);
-        for (int s = 0; subs[s]; s++) {
+        for (int i = 0; subs[i]; i++) {
             char root[1400];
-            snprintf(root, sizeof(root), "%s%s", base_copy, subs[s]);
-            if (is_dir(root) && search_vodka_rec(root, 3, out, cap)) {
-                printf("[Installation] Vodka detected: %s\n", out);
+            snprintf(root, sizeof(root), "%s%s", base_copy, subs[i]);
+            if (!is_dir(root)) continue;
+            g_search_budget = 20000;
+            if (search_vodka_rec(root, 4, out, cap)) {
+                printf("[Installation] Game detected (user folders): %s\n", out);
                 return 1;
             }
         }
     }
-    const char *roots[] = { "C:\\Games", "D:\\Games", "E:\\Games",
-                            "F:\\Games", "G:\\Games", NULL };
-    for (int i = 0; roots[i]; i++)
-        if (is_dir(roots[i]) && search_vodka_rec(roots[i], 3, out, cap)) {
-            printf("[Installation] Vodka detected: %s\n", out);
-            return 1;
+    // 6. Every fixed or removable drive: common roots and folder names.
+    // No drive letter or installation path is assumed.
+    DWORD drives = GetLogicalDrives();
+    const char *roots[] = { "", "\\Games", "\\Game", "\\SteamLibrary",
+                            "\\Program Files", "\\Program Files (x86)", NULL };
+    const char *names[] = { "Vodka", "vodka", "Larp", "LarpCity",
+                            "GTA VI", "GTAVI", "Grand Theft Auto VI",
+                            "GTA6", NULL };
+    for (int d = 0; d < 26; d++) {
+        if (!(drives & (1u << d))) continue;
+        char drive[8];
+        snprintf(drive, sizeof(drive), "%c:\\", 'A' + d);
+        DWORD type = GetDriveTypeA(drive);
+        if (type != 3 && type != 2) continue; // fixed or removable only
+        for (int r = 0; roots[r]; r++) {
+            for (int n = 0; names[n]; n++) {
+                char candidate[1400];
+                snprintf(candidate, sizeof(candidate), "%c:%s\\%s",
+                         'A' + d, roots[r], names[n]);
+                if (try_candidate(candidate, "drive scan", out, cap)) return 1;
+            }
+            char root[1400];
+            snprintf(root, sizeof(root), "%c:%s", 'A' + d, roots[r]);
+            if (roots[r][0] && is_dir(root)) {
+                g_search_budget = 20000;
+                if (search_vodka_rec(root, 3, out, cap)) {
+                    printf("[Installation] Game detected (drive scan): %s\n", out);
+                    return 1;
+                }
+            }
         }
+    }
 #endif
     return 0;
 }
@@ -1784,7 +1942,7 @@ static int ask_vodka_path(char *out, size_t cap) {
     }
     printf("[Installation] Vodka could not be found automatically.\n");
     printf("[Installation] Drag the Vodka folder (or vodka.exe) into this window, then press Enter.\n");
-    printf("[Installation] Or type the path, e.g. G:\\Games\\Vodka. Enter alone to skip installation.\n");
+    printf("[Installation] Or type the path, e.g. D:\\My Games\\Vodka. Enter alone to skip installation.\n");
     printf("Vodka path: ");
     char line[1200];
     if (!console_read_line(line, sizeof(line))) return 0;
@@ -1813,7 +1971,20 @@ static int ensure_installed(int force) {
         return 0;
     }
     int ok1 = install_embedded(mods, "RichPresence.asi", ASI_BYTES, ASI_LEN, force);
-    int ok2 = install_embedded(mods, "ViceHook.dll", VICEHOOK_BYTES, VICEHOOK_LEN, force);
+    // Respect an existing ViceHook installation: it may be newer than the
+    // bundled copy. Only install the bundled one when absent, or when the
+    // user explicitly reinstalls.
+    char vicehook_path[1500];
+    snprintf(vicehook_path, sizeof(vicehook_path), "%s\\ViceHook.dll", mods);
+    int ok2;
+    if (!force && file_exists(vicehook_path) &&
+        !bytes_equal_file(vicehook_path, VICEHOOK_BYTES, VICEHOOK_LEN)) {
+        printf("[Installation] Existing ViceHook.dll kept as-is.\n");
+        ok2 = 1;
+    } else {
+        ok2 = install_embedded(mods, "ViceHook.dll", VICEHOOK_BYTES,
+                               VICEHOOK_LEN, force);
+    }
     const char *bad[2] = { "ViceMenu.asi", "Kerosene.asi" };
     for (int i = 0; i < 2; i++) {
         char bp[1500];
@@ -1997,13 +2168,25 @@ int main(int argc, char **argv) {
     return 0;
 #else
     Config cfg = load_config();
-    int official = cfg.client_id[0] == 0;
-    const char *client_id = official ? OFFICIAL_CLIENT_ID : cfg.client_id;
-    printf("Configuration ready: client_id %s.\n", client_id);
-    if (official) {
-        printf("Official Discord application mode, without Jason or Lucia images.\n");
-        printf("For custom images, enter your Discord application ID "
-               "in config.ini.\n");
+    g_discord_pipe = cfg.discord_pipe;
+    snprintf(g_config_game_path, sizeof(g_config_game_path), "%s", cfg.game_path);
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--game-path"))
+            snprintf(g_config_game_path, sizeof(g_config_game_path), "%s",
+                     argv[i + 1]);
+    int shared_app = cfg.client_id[0] == 0;
+    const char *client_id = shared_app ? DEFAULT_CLIENT_ID : cfg.client_id;
+    printf("Configuration ready: client_id %s (%s).\n", client_id,
+           shared_app ? "shared ViceCityRich application"
+                      : "custom application from config.ini");
+    if (argc >= 2 && !strcmp(argv[1], "--detect-game")) {
+        char detected[1200];
+        if (detect_vodka(detected, sizeof(detected))) {
+            printf("Detected game folder: %s\n", detected);
+            return 0;
+        }
+        printf("No game installation detected automatically.\n");
+        return 1;
     }
     if (argc >= 2 && !strcmp(argv[1], "--test-discord"))
         return run_test_discord(client_id);
@@ -2149,7 +2332,7 @@ int main(int argc, char **argv) {
             format_playing_as(small_name, small_hover, sizeof(small_hover));
 
         char assets[1024] = "";
-        if (!official) {
+        {
             char parts[1024] = "";
             if (cfg.large_image[0]) {
                 char ei[256], et[512];

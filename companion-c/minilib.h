@@ -76,6 +76,20 @@ typedef struct {
 __declspec(dllimport) HANDLE __stdcall FindFirstFileA(const char *, WIN32_FIND_DATAA *);
 __declspec(dllimport) BOOL __stdcall FindNextFileA(HANDLE, WIN32_FIND_DATAA *);
 __declspec(dllimport) BOOL __stdcall FindClose(HANDLE);
+__declspec(dllimport) DWORD __stdcall GetLogicalDrives(void);
+__declspec(dllimport) DWORD __stdcall GetDriveTypeA(const char *);
+__declspec(dllimport) HANDLE __stdcall CreateToolhelp32Snapshot(DWORD, DWORD);
+typedef struct {
+    DWORD dwSize, cntUsage, th32ProcessID;
+    unsigned long long th32DefaultHeapID;
+    DWORD th32ModuleID, cntThreads, th32ParentProcessID;
+    long pcPriClassBase;
+    DWORD dwFlags;
+    char szExeFile[260];
+} PROCESSENTRY32A;
+__declspec(dllimport) void *__stdcall GetProcAddress(HANDLE, const char *);
+__declspec(dllimport) HANDLE __stdcall OpenProcess(DWORD, BOOL, DWORD);
+__declspec(dllimport) BOOL __stdcall QueryFullProcessImageNameA(HANDLE, DWORD, char *, DWORD *);
 __declspec(dllimport) HANDLE __stdcall CreateMutexA(void *, BOOL, const char *);
 __declspec(dllimport) BOOL __stdcall AllocConsole(void);
 __declspec(dllimport) BOOL __stdcall AttachConsole(DWORD);
