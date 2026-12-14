@@ -44,8 +44,8 @@
 
 // Current release. The manual update check compares it with the
 // latest GitHub release tag of Nvctiis/ViceCityRich.
-#define VCR_VERSION "1.4"
-#define VCR_VERSION_LABEL "V1.4"
+#define VCR_VERSION "1.5"
+#define VCR_VERSION_LABEL "V1.5"
 
 // Shared ViceCityRich Discord application. Users may override it in
 // their per-user config.ini with their own application and asset names.
@@ -158,6 +158,7 @@ typedef struct {
     char game_path[1200];
     int discord_pipe; // -1 automatic, otherwise 0-9
     int start_with_windows; // -1 unset, 0 off, 1 on
+    int prioritize_over_medal; // -1 unset, 0 off, 1 on
 } Config;
 
 static void trim(char *s) {
@@ -195,13 +196,16 @@ static void apply_config_text(Config *c, char *txt) {
             if (!strcmp(v, "auto") || !*v) c->discord_pipe = -1;
             else if (v[0] >= '0' && v[0] <= '9' && !v[1]) c->discord_pipe = v[0] - '0';
         }
-        else if (!strcmp(k, "start_with_windows")) {
+        else if (!strcmp(k, "start_with_windows") ||
+                 !strcmp(k, "prioritize_over_medal")) {
+            int *target = !strcmp(k, "start_with_windows")
+                ? &c->start_with_windows : &c->prioritize_over_medal;
             if (!strcmp(v, "on") || !strcmp(v, "1") ||
                 !strcmp(v, "true") || !strcmp(v, "yes"))
-                c->start_with_windows = 1;
+                *target = 1;
             else if (!strcmp(v, "off") || !strcmp(v, "0") ||
                      !strcmp(v, "false") || !strcmp(v, "no"))
-                c->start_with_windows = 0;
+                *target = 0;
         }
     }
 }
@@ -238,6 +242,11 @@ static void ensure_user_config(void) {
           "; the presence is ready when the game starts. Toggle it from the\n"
           "; tray menu, or set this to off.\n"
           "start_with_windows=on\n"
+          "; While Medal is running, refresh the Discord activity every\n"
+          "; 20 seconds so ViceCityRich stays the latest activity. This\n"
+          "; does nothing when Medal is closed. Toggle it from the tray\n"
+          "; menu, or set this to off.\n"
+          "prioritize_over_medal=on\n"
           "details_template=Wandering around {place_phrase}\n", f);
     fclose(f);
 }
@@ -253,6 +262,7 @@ static Config load_config(void) {
     c.small_text = 1;
     c.discord_pipe = -1;
     c.start_with_windows = -1;
+    c.prioritize_over_medal = -1;
     set_str(c.details_template, sizeof(c.details_template),
             DEFAULT_DETAILS_TEMPLATE);
     set_str(c.language, sizeof(c.language), "auto");
@@ -484,6 +494,100 @@ static int toggle_start_with_windows(void) {
     printf("[Startup] Start with Windows %s by tray menu%s.\n",
            enable ? "enabled" : "disabled", ok ? "" : " (registry update failed)");
     return enable;
+}
+
+// Medal priority mode.
+// Discord RPC has no documented priority field for competing local
+// activities. In practice the most recently updated activity is the
+// one shown, so while Medal.exe is running the companion refreshes
+// the unchanged activity at the existing 20-second minimum interval.
+// Detection lives only in this below-normal-priority companion
+// process, never in the game plugin, and runs at most every
+// 30 seconds. Nothing changes when Medal is closed.
+static int g_prioritize_over_medal = 1;
+static int g_medal_preference_applied = 0;
+static int g_medal_running = -1; // -1 unknown, 0 absent, 1 running
+static long long g_medal_last_check = 0;
+static void apply_medal_priority_preference(int preference) {
+    if (g_medal_preference_applied) return;
+    g_medal_preference_applied = 1;
+    if (preference < 0) {
+        // Default on: the mode is inert unless Medal is detected.
+        // Persist it once so a later off choice is unambiguous and
+        // is respected by restarts and updates.
+        preference = 1;
+        update_user_config_value("prioritize_over_medal", "on");
+        printf("[Medal] Prioritize over Medal enabled by default. "
+               "Toggle it from the tray menu to disable.\n");
+    }
+    g_prioritize_over_medal = preference;
+    printf("[Medal] Priority mode %s.\n", preference ? "on" : "off");
+}
+static int toggle_medal_priority(void) {
+    int enable = !g_prioritize_over_medal;
+    if (!update_user_config_value("prioritize_over_medal",
+                                  enable ? "on" : "off"))
+        printf("[Medal] WARNING: could not save the priority preference.\n");
+    g_prioritize_over_medal = enable;
+    if (enable) {
+        // Recheck on the next in-game loop instead of waiting for
+        // the regular 30-second detection interval.
+        g_medal_running = -1;
+        g_medal_last_check = 0;
+    }
+    printf("[Medal] Priority mode %s by tray menu.\n",
+           enable ? "on" : "off");
+    return enable;
+}
+static int ascii_equal_ignore_case(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return 0;
+    }
+    return *a == *b;
+}
+static int medal_process_running(void) {
+    HANDLE snap = CreateToolhelp32Snapshot(0x2, 0); // TH32CS_SNAPPROCESS
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    PROCESSENTRY32A pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+    typedef BOOL (__stdcall *Process32Fn)(HANDLE, PROCESSENTRY32A *);
+    HANDLE kernel32 = GetModuleHandleA("kernel32.dll");
+    Process32Fn process_first = kernel32
+        ? (Process32Fn)GetProcAddress(kernel32, "Process32First") : NULL;
+    Process32Fn process_next = kernel32
+        ? (Process32Fn)GetProcAddress(kernel32, "Process32Next") : NULL;
+    if (!process_first || !process_next) { CloseHandle(snap); return -1; }
+    int found = 0;
+    if (process_first(snap, &pe)) {
+        do {
+            if (ascii_equal_ignore_case(pe.szExeFile, "Medal.exe")) {
+                found = 1;
+                break;
+            }
+        } while (process_next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+static int update_medal_detection(long long now) {
+    if (!g_prioritize_over_medal) return 0;
+    if (g_medal_last_check && now - g_medal_last_check < 30)
+        return g_medal_running == 1;
+    g_medal_last_check = now;
+    int running = medal_process_running();
+    if (running < 0) return g_medal_running == 1; // keep last known state
+    if (running != g_medal_running) {
+        g_medal_running = running;
+        printf("[Medal] Medal %s.\n", running
+               ? "detected: refreshing the activity every 20 seconds "
+                 "while in game"
+               : "no longer detected: normal refresh resumed");
+    }
+    return running;
 }
 #endif
 
@@ -1574,6 +1678,7 @@ static HWND g_tray_hwnd = NULL;
 #define ID_MENU_QUIT 1005
 #define ID_MENU_UPDATE 1006
 #define ID_MENU_STARTUP 1007
+#define ID_MENU_MEDAL_PRIORITY 1008
 #define ID_MENU_LANG_AUTO 2000
 #define ID_MENU_LANG_BASE 2001
 
@@ -1721,7 +1826,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             char status_line[640];
             unsigned short w_status[640], w_logs[128], w_reinstall[128];
             unsigned short w_uninstall[128], w_quit[128], w_lang[128], w_item[128];
-            unsigned short w_update[128], w_startup[128];
+            unsigned short w_update[128], w_startup[128], w_medal[128];
             const char *status = g_status[0] ? g_status : L()->waiting_both;
             replace_all(L()->status, "{status}", status, status_line, sizeof(status_line));
             utf8_to_wide(status_line, w_status, 640);
@@ -1732,6 +1837,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             utf8_to_wide(L()->language, w_lang, 128);
             utf8_to_wide(L()->update, w_update, 128);
             utf8_to_wide(L()->start_with_windows, w_startup, 128);
+            utf8_to_wide(L()->prioritize_over_medal, w_medal, 128);
             AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_MENU_STATUS, w_status);
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, ID_MENU_LOGS, w_logs);
@@ -1752,6 +1858,9 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             AppendMenuW(menu,
                         MF_STRING | (autostart_is_enabled() ? MF_CHECKED : 0),
                         ID_MENU_STARTUP, w_startup);
+            AppendMenuW(menu,
+                        MF_STRING | (g_prioritize_over_medal ? MF_CHECKED : 0),
+                        ID_MENU_MEDAL_PRIORITY, w_medal);
             AppendMenuW(menu, MF_STRING, ID_MENU_UNINSTALL, w_uninstall);
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, ID_MENU_QUIT, w_quit);
@@ -1775,6 +1884,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case ID_MENU_QUIT: g_tray_action = 3; return 0;
         case ID_MENU_UPDATE: if (!g_update_busy) g_tray_action = 4; return 0;
         case ID_MENU_STARTUP: g_tray_action = 5; return 0;
+        case ID_MENU_MEDAL_PRIORITY: g_tray_action = 6; return 0;
         default:
             if (LOWORD(wp) == ID_MENU_LANG_AUTO) {
                 save_language_choice("auto");
@@ -2797,6 +2907,7 @@ int main(int argc, char **argv) {
         snprintf(g_status, sizeof(g_status), "%s", L()->waiting_both);
         if (!explicit_mode)
             apply_startup_preference(early_cfg.start_with_windows);
+        apply_medal_priority_preference(early_cfg.prioritize_over_medal);
     }
     if (!explicit_mode) {
         HANDLE mutex = NULL;
@@ -2980,6 +3091,12 @@ int main(int argc, char **argv) {
             tray_notify("GTA6RichPresence",
                         enabled ? L()->startup_enabled
                                 : L()->startup_disabled);
+        } else if (g_tray_action == 6) {
+            g_tray_action = 0;
+            int enabled = toggle_medal_priority();
+            tray_notify("GTA6RichPresence",
+                        enabled ? L()->medal_priority_enabled
+                                : L()->medal_priority_disabled);
         } else if (g_tray_action == 4) {
             g_tray_action = 0;
             printf("[Background] Update check requested from the tray menu.\n");
@@ -3023,6 +3140,8 @@ int main(int argc, char **argv) {
             if (session_start != 0) {
                 if (connected) discord_set_activity("null");
                 session_start = 0; last_sent[0] = 0;
+                g_medal_running = -1;
+                g_medal_last_check = 0;
                 printf("Game closed or paused: presence cleared.\n");
                 last_wait_code = -1;
             }
@@ -3143,8 +3262,16 @@ int main(int argc, char **argv) {
                    "on Discord's side, or the activity may be hidden by privacy settings.\n");
         }
         int changed = strcmp(activity, last_sent) != 0;
-        // Periodic resend to cover a reconnection or a lost response.
-        if ((changed && now_sec() - last_send_ts >= 20) || now_sec() - last_send_ts >= 600) {
+        long long since_last_send = now_sec() - last_send_ts;
+        // Medal priority only applies to a fresh in-game state with
+        // Discord connected. It refreshes the unchanged activity at
+        // the same 20-second minimum used for changed activities;
+        // without Medal, the normal changed/600-second rules apply.
+        int medal_priority = connected &&
+                             update_medal_detection(now_sec());
+        if ((changed && since_last_send >= 20) ||
+            since_last_send >= 600 ||
+            (medal_priority && since_last_send >= 20)) {
             if (connected) {
                 static int send_logged = 0;
                 if (!send_logged) { send_logged = 1; printf("[Discord] Sending SET_ACTIVITY: %s\n", details); }
