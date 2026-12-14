@@ -8,6 +8,8 @@
 typedef void *HANDLE;
 typedef unsigned long DWORD;
 typedef int BOOL;
+typedef long LONG;
+typedef HANDLE HMODULE;
 #define INVALID_HANDLE_VALUE ((HANDLE)(long long)-1)
 #define GENERIC_READ 0x80000000UL
 #define GENERIC_WRITE 0x40000000UL
@@ -38,6 +40,8 @@ __declspec(dllimport) BOOL __stdcall CloseHandle(HANDLE);
 __declspec(dllimport) HANDLE __stdcall CreateThread(void *, size_t, DWORD (__stdcall *)(void *), void *, DWORD, DWORD *);
 __declspec(dllimport) void __stdcall Sleep(DWORD);
 __declspec(dllimport) DWORD __stdcall GetModuleFileNameA(HANDLE, char *, DWORD);
+__declspec(dllimport) DWORD __stdcall GetModuleFileNameW(HANDLE, unsigned short *, DWORD);
+__declspec(dllimport) HMODULE __stdcall LoadLibraryA(const char *);
 __declspec(dllimport) BOOL __stdcall CreateDirectoryA(const char *, void *);
 __declspec(dllimport) DWORD __stdcall GetLastError(void);
 __declspec(dllimport) DWORD __stdcall GetCurrentProcessId(void);

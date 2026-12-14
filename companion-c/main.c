@@ -11,6 +11,7 @@
 // automatic update check, ever.
 //
 // Options:
+//   --background         run silently in the notification area (default)
 //   --console            show the diagnostic console
 //   --install            reinstall the plugin and ViceHook
 //   --update             check GitHub for a newer release and install it
@@ -43,8 +44,8 @@
 
 // Current release. The manual update check compares it with the
 // latest GitHub release tag of Nvctiis/ViceCityRich.
-#define VCR_VERSION "1.3"
-#define VCR_VERSION_LABEL "V1.3"
+#define VCR_VERSION "1.4"
+#define VCR_VERSION_LABEL "V1.4"
 
 // Shared ViceCityRich Discord application. Users may override it in
 // their per-user config.ini with their own application and asset names.
@@ -156,6 +157,7 @@ typedef struct {
     char language[32];
     char game_path[1200];
     int discord_pipe; // -1 automatic, otherwise 0-9
+    int start_with_windows; // -1 unset, 0 off, 1 on
 } Config;
 
 static void trim(char *s) {
@@ -193,6 +195,14 @@ static void apply_config_text(Config *c, char *txt) {
             if (!strcmp(v, "auto") || !*v) c->discord_pipe = -1;
             else if (v[0] >= '0' && v[0] <= '9' && !v[1]) c->discord_pipe = v[0] - '0';
         }
+        else if (!strcmp(k, "start_with_windows")) {
+            if (!strcmp(v, "on") || !strcmp(v, "1") ||
+                !strcmp(v, "true") || !strcmp(v, "yes"))
+                c->start_with_windows = 1;
+            else if (!strcmp(v, "off") || !strcmp(v, "0") ||
+                     !strcmp(v, "false") || !strcmp(v, "no"))
+                c->start_with_windows = 0;
+        }
     }
 }
 static void ensure_user_config(void) {
@@ -224,6 +234,10 @@ static void ensure_user_config(void) {
           "; Discord desktop variants share discord-ipc pipes. auto tries 0-9;\n"
           "; set 0-9 only when several Discord clients run at once.\n"
           "discord_pipe=auto\n"
+          "; Start silently in the notification area at Windows sign-in, so\n"
+          "; the presence is ready when the game starts. Toggle it from the\n"
+          "; tray menu, or set this to off.\n"
+          "start_with_windows=on\n"
           "details_template=Wandering around {place_phrase}\n", f);
     fclose(f);
 }
@@ -238,6 +252,7 @@ static Config load_config(void) {
     set_str(c.small_both, sizeof(c.small_both), "both_vc");
     c.small_text = 1;
     c.discord_pipe = -1;
+    c.start_with_windows = -1;
     set_str(c.details_template, sizeof(c.details_template),
             DEFAULT_DETAILS_TEMPLATE);
     set_str(c.language, sizeof(c.language), "auto");
@@ -268,6 +283,209 @@ static Config load_config(void) {
         set_str(c.small_both, sizeof(c.small_both), "both_vc");
     return c;
 }
+
+
+// Per-user Windows sign-in startup.
+// The companion is the watcher: Windows starts it silently at sign-in,
+// it waits in the notification area at below-normal priority, and the
+// existing state-file polling publishes the presence as soon as the
+// game plugin starts writing. No code is injected into the game to
+// launch anything, and no extra watcher process is needed.
+static int update_user_config_value(const char *key, const char *value) {
+    char dir[1024], path[1200], tmp_path[1300];
+    state_dir(dir, sizeof(dir));
+#ifdef _WIN32
+    CreateDirectoryA(dir, NULL);
+#endif
+    snprintf(path, sizeof(path), "%s\\config.ini", dir);
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    char *txt = read_file(path, NULL);
+    FILE *out = fopen(tmp_path, "wb");
+    if (!out) { free(txt); return 0; }
+    int written = 0;
+    if (txt) {
+        char *save = NULL;
+        for (char *line = strtok_r(txt, "\n", &save); line;
+             line = strtok_r(NULL, "\n", &save)) {
+            size_t n = strlen(line);
+            if (n && line[n - 1] == '\r') line[n - 1] = 0;
+            char probe[1400];
+            snprintf(probe, sizeof(probe), "%s", line);
+            trim(probe);
+            char *eq = strchr(probe, '=');
+            int is_key = 0;
+            if (eq) {
+                *eq = 0;
+                trim(probe);
+                is_key = !strcmp(probe, key);
+            }
+            if (is_key) {
+                if (!written) {
+                    char entry[512];
+                    snprintf(entry, sizeof(entry), "%s=%s\n", key, value);
+                    fputs(entry, out);
+                    written = 1;
+                }
+                // Drop duplicate entries for the same key.
+            } else {
+                fputs(line, out);
+                fputs("\n", out);
+            }
+        }
+        free(txt);
+    }
+    if (!written) {
+        char entry[512];
+        snprintf(entry, sizeof(entry), "%s=%s\n", key, value);
+        fputs(entry, out);
+    }
+    if (fclose(out) != 0) {
+#ifdef _WIN32
+        DeleteFileA(tmp_path);
+#endif
+        return 0;
+    }
+#ifdef _WIN32
+    if (!MoveFileExA(tmp_path, path, 0x1 | 0x8)) { // replace, write-through
+        DeleteFileA(tmp_path);
+        return 0;
+    }
+#else
+    if (rename(tmp_path, path) != 0) return 0;
+#endif
+    return 1;
+}
+
+#ifdef _WIN32
+#define AUTOSTART_VALUE_NAME L"GTA6RichPresence"
+#define AUTOSTART_RUN_KEY \
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+typedef LONG (__stdcall *RegOpenKeyExWFn)(void *, const unsigned short *,
+                                          DWORD, DWORD, void **);
+typedef LONG (__stdcall *RegQueryValueExWFn)(void *, const unsigned short *,
+                                             DWORD *, DWORD *,
+                                             unsigned char *, DWORD *);
+typedef LONG (__stdcall *RegSetValueExWFn)(void *, const unsigned short *,
+                                           DWORD, DWORD,
+                                           const unsigned char *, DWORD);
+typedef LONG (__stdcall *RegDeleteValueWFn)(void *, const unsigned short *);
+typedef LONG (__stdcall *RegCloseKeyFn)(void *);
+typedef struct {
+    RegOpenKeyExWFn open;
+    RegQueryValueExWFn query;
+    RegSetValueExWFn set;
+    RegDeleteValueWFn del;
+    RegCloseKeyFn close;
+} RegistryApi;
+static int registry_api(RegistryApi *api) {
+    // Loaded dynamically so the executable gains no new import.
+    HMODULE advapi = LoadLibraryA("advapi32.dll");
+    if (!advapi) return 0;
+    api->open = (RegOpenKeyExWFn)GetProcAddress(advapi, "RegOpenKeyExW");
+    api->query = (RegQueryValueExWFn)GetProcAddress(advapi, "RegQueryValueExW");
+    api->set = (RegSetValueExWFn)GetProcAddress(advapi, "RegSetValueExW");
+    api->del = (RegDeleteValueWFn)GetProcAddress(advapi, "RegDeleteValueW");
+    api->close = (RegCloseKeyFn)GetProcAddress(advapi, "RegCloseKey");
+    return api->open && api->query && api->set && api->del && api->close;
+}
+static int autostart_command(unsigned short *out, int cap) {
+    unsigned short exe[1400];
+    DWORD n = GetModuleFileNameW(NULL, exe, 1400);
+    if (!n || n >= 1400) return 0;
+    // Quoted path plus an explicit silent-background flag.
+    const unsigned short *suffix = L"\" --background";
+    int need = 1 + (int)n + 15;
+    if (need >= cap) return 0;
+    int o = 0;
+    out[o++] = '"';
+    for (DWORD i = 0; i < n; i++) out[o++] = exe[i];
+    for (int i = 0; suffix[i]; i++) out[o++] = suffix[i];
+    out[o] = 0;
+    return 1;
+}
+static int autostart_is_enabled(void) {
+    RegistryApi api;
+    if (!registry_api(&api)) return 0;
+    void *key = NULL;
+    // HKEY_CURRENT_USER, KEY_QUERY_VALUE.
+    if (api.open((void *)(unsigned long long)0x80000001ULL,
+                 AUTOSTART_RUN_KEY, 0, 0x0001, &key) != 0)
+        return 0;
+    unsigned short value[1600], expected[1600];
+    DWORD type = 0, bytes = sizeof(value);
+    LONG rc = api.query(key, AUTOSTART_VALUE_NAME, NULL, &type,
+                        (unsigned char *)value, &bytes);
+    api.close(key);
+    if (rc != 0 || (type != 1 && type != 2) || bytes < 2) return 0;
+    value[(bytes / 2) < 1599 ? (bytes / 2) : 1599] = 0;
+    if (!autostart_command(expected, 1600)) return 0;
+    // Exact match only: a stale path from a moved executable is not
+    // reported as enabled, and is repaired on the next normal launch
+    // when the saved preference is on.
+    for (int i = 0; ; i++) {
+        unsigned short a = value[i], b = expected[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned short)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (unsigned short)(b + 32);
+        if (a != b) return 0;
+        if (!a) return 1;
+    }
+}
+static int autostart_set_registry(int enabled) {
+    RegistryApi api;
+    if (!registry_api(&api)) return 0;
+    void *key = NULL;
+    // HKEY_CURRENT_USER, KEY_SET_VALUE. Per-user only, no admin rights.
+    if (api.open((void *)(unsigned long long)0x80000001ULL,
+                 AUTOSTART_RUN_KEY, 0, 0x0002, &key) != 0)
+        return 0;
+    LONG rc;
+    if (enabled) {
+        unsigned short command[1600];
+        if (!autostart_command(command, 1600)) { api.close(key); return 0; }
+        int len = 0;
+        while (command[len]) len++;
+        rc = api.set(key, AUTOSTART_VALUE_NAME, 0, 1, // REG_SZ
+                     (const unsigned char *)command,
+                     (DWORD)(len + 1) * 2);
+    } else {
+        rc = api.del(key, AUTOSTART_VALUE_NAME);
+        if (rc == 2) rc = 0; // already absent
+    }
+    api.close(key);
+    return rc == 0;
+}
+static int g_start_with_windows = -1;
+static void apply_startup_preference(int preference) {
+    // First run of V1.4, including existing V1.3 users whose config has
+    // no key yet: enable once and persist it. A saved off is respected
+    // forever after; it is never re-enabled by later launches/updates.
+    if (preference < 0) {
+        preference = 1;
+        update_user_config_value("start_with_windows", "on");
+        printf("[Startup] Start with Windows enabled (first V1.4 launch). "
+               "Toggle it from the tray menu to disable.\n");
+    }
+    g_start_with_windows = preference;
+    if (autostart_set_registry(preference)) {
+        printf("[Startup] Start with Windows: %s.\n",
+               preference ? "on (silent tray watcher at sign-in)" : "off");
+    } else {
+        printf("[Startup] WARNING: could not %s the per-user Windows "
+               "sign-in entry.\n", preference ? "create" : "remove");
+    }
+}
+static int toggle_start_with_windows(void) {
+    int enable = !autostart_is_enabled();
+    if (!update_user_config_value("start_with_windows",
+                                  enable ? "on" : "off"))
+        printf("[Startup] WARNING: could not save the startup preference.\n");
+    g_start_with_windows = enable;
+    int ok = autostart_set_registry(enable);
+    printf("[Startup] Start with Windows %s by tray menu%s.\n",
+           enable ? "enabled" : "disabled", ok ? "" : " (registry update failed)");
+    return enable;
+}
+#endif
 
 static int valid_label(const char *s);
 static int road_label(const char *s);
@@ -1355,6 +1573,7 @@ static HWND g_tray_hwnd = NULL;
 #define ID_MENU_UNINSTALL 1004
 #define ID_MENU_QUIT 1005
 #define ID_MENU_UPDATE 1006
+#define ID_MENU_STARTUP 1007
 #define ID_MENU_LANG_AUTO 2000
 #define ID_MENU_LANG_BASE 2001
 
@@ -1502,7 +1721,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             char status_line[640];
             unsigned short w_status[640], w_logs[128], w_reinstall[128];
             unsigned short w_uninstall[128], w_quit[128], w_lang[128], w_item[128];
-            unsigned short w_update[128];
+            unsigned short w_update[128], w_startup[128];
             const char *status = g_status[0] ? g_status : L()->waiting_both;
             replace_all(L()->status, "{status}", status, status_line, sizeof(status_line));
             utf8_to_wide(status_line, w_status, 640);
@@ -1512,6 +1731,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             utf8_to_wide(L()->quit, w_quit, 128);
             utf8_to_wide(L()->language, w_lang, 128);
             utf8_to_wide(L()->update, w_update, 128);
+            utf8_to_wide(L()->start_with_windows, w_startup, 128);
             AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_MENU_STATUS, w_status);
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, ID_MENU_LOGS, w_logs);
@@ -1529,6 +1749,9 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             AppendMenuW(menu, MF_STRING, ID_MENU_REINSTALL, w_reinstall);
             AppendMenuW(menu, MF_STRING | (g_update_busy ? MF_GRAYED : 0),
                         ID_MENU_UPDATE, w_update);
+            AppendMenuW(menu,
+                        MF_STRING | (autostart_is_enabled() ? MF_CHECKED : 0),
+                        ID_MENU_STARTUP, w_startup);
             AppendMenuW(menu, MF_STRING, ID_MENU_UNINSTALL, w_uninstall);
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, ID_MENU_QUIT, w_quit);
@@ -1551,6 +1774,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         case ID_MENU_QUIT: g_tray_action = 3; return 0;
         case ID_MENU_UPDATE: if (!g_update_busy) g_tray_action = 4; return 0;
+        case ID_MENU_STARTUP: g_tray_action = 5; return 0;
         default:
             if (LOWORD(wp) == ID_MENU_LANG_AUTO) {
                 save_language_choice("auto");
@@ -2469,6 +2693,12 @@ static void delete_tree_rec(const char *dir) {
 #endif
 static int uninstall_all(void) {
     printf("[Uninstall] Starting uninstallation.\n");
+#ifdef _WIN32
+    if (autostart_set_registry(0))
+        printf("[Uninstall] Windows sign-in startup entry removed.\n");
+    else
+        printf("[Uninstall] WARNING: could not remove the Windows sign-in startup entry.\n");
+#endif
     char vodka[1200];
     int have = detect_vodka(vodka, sizeof(vodka));
     if (!have) have = ask_vodka_path(vodka, sizeof(vodka));
@@ -2542,6 +2772,7 @@ int main(int argc, char **argv) {
     char after_update_old[1500] = "";
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--console")) g_console_mode = 1;
+        if (!strcmp(argv[i], "--background")) continue;
         // Internal relaunch flag after a manual update: background
         // mode, with the previous executable to clean up.
         if (!strcmp(argv[i], "--after-update") && i + 1 < argc) {
@@ -2550,7 +2781,9 @@ int main(int argc, char **argv) {
             i++;
             continue;
         }
-        if (argv[i][0] == '-' && argv[i][1] == '-') explicit_mode = 1;
+        if (argv[i][0] == '-' && argv[i][1] == '-' &&
+            strcmp(argv[i], "--background"))
+            explicit_mode = 1;
     }
     if (g_console_mode || explicit_mode) {
         if (!AttachConsole(0xFFFFFFFFUL)) AllocConsole();
@@ -2562,6 +2795,8 @@ int main(int argc, char **argv) {
         Config early_cfg = load_config();
         init_language(early_cfg.language);
         snprintf(g_status, sizeof(g_status), "%s", L()->waiting_both);
+        if (!explicit_mode)
+            apply_startup_preference(early_cfg.start_with_windows);
     }
     if (!explicit_mode) {
         HANDLE mutex = NULL;
@@ -2739,6 +2974,12 @@ int main(int argc, char **argv) {
             if (connected) discord_set_activity("null");
             tray_remove();
             return 0;
+        } else if (g_tray_action == 5) {
+            g_tray_action = 0;
+            int enabled = toggle_start_with_windows();
+            tray_notify("GTA6RichPresence",
+                        enabled ? L()->startup_enabled
+                                : L()->startup_disabled);
         } else if (g_tray_action == 4) {
             g_tray_action = 0;
             printf("[Background] Update check requested from the tray menu.\n");
