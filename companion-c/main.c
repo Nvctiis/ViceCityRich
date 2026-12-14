@@ -44,12 +44,14 @@
 
 // Current release. The manual update check compares it with the
 // latest GitHub release tag of Nvctiis/ViceCityRich.
-#define VCR_VERSION "1.4"
-#define VCR_VERSION_LABEL "V1.4"
+#define VCR_VERSION "1.5"
+#define VCR_VERSION_LABEL "V1.5"
 
-// Shared ViceCityRich Discord application. Users may override it in
-// their per-user config.ini with their own application and asset names.
-static const char *DEFAULT_CLIENT_ID = "1581278378303033465";
+// Discord's official Grand Theft Auto VI game entry. Using the
+// detectable game application lets Discord attach its official name,
+// cover art and Recent Activity history. Users may still override it
+// in their per-user config.ini with their own application and assets.
+static const char *DEFAULT_CLIENT_ID = "1445160676522856458";
 // Default details template: when config.ini holds this exact value, the
 // localized roaming phrase from i18n.h is used instead.
 static int g_discord_pipe = -1;
@@ -216,14 +218,15 @@ static void ensure_user_config(void) {
     FILE *f = fopen(path, "wb");
     if (!f) return;
     fputs("; ViceCityRich per-user configuration.\n"
-          "; Leave client_id empty for the shared ViceCityRich Discord application.\n"
+          "; Leave client_id empty for Discord's official Grand Theft Auto VI\n"
+          "; game entry, including its cover art and Recent Activity history.\n"
           "; Set your own client_id and asset names to use your own application.\n"
           "client_id=\n"
-          "large_image=gta6_cover\n"
+          "large_image=\n"
           "large_text=Grand Theft Auto VI\n"
-          "small_jason=jason_vc\n"
-          "small_lucia=lucia_vc\n"
-          "small_both=both_vc\n"
+          "small_jason=\n"
+          "small_lucia=\n"
+          "small_both=\n"
           "small_unknown=\n"
           "small_text=on\n"
           "; auto follows the game, then Windows. Or: en fr it de es-ES es-MX\n"
@@ -245,11 +248,11 @@ static Config load_config(void) {
     Config c;
     memset(&c, 0, sizeof(c));
     c.client_id[0] = 0; // empty = shared application, never forced
-    set_str(c.large_image, sizeof(c.large_image), "gta6_cover");
+    c.large_image[0] = 0; // official game entry supplies the cover
     set_str(c.large_text, sizeof(c.large_text), "Grand Theft Auto VI");
-    set_str(c.small_jason, sizeof(c.small_jason), "jason_vc");
-    set_str(c.small_lucia, sizeof(c.small_lucia), "lucia_vc");
-    set_str(c.small_both, sizeof(c.small_both), "both_vc");
+    c.small_jason[0] = 0;
+    c.small_lucia[0] = 0;
+    c.small_both[0] = 0;
     c.small_text = 1;
     c.discord_pipe = -1;
     c.start_with_windows = -1;
@@ -271,16 +274,30 @@ static Config load_config(void) {
     txt = read_file(path, NULL);
     if (txt) { apply_config_text(&c, txt); free(txt); }
 
-    if (!strcmp(c.large_image, "gta6"))
-        set_str(c.large_image, sizeof(c.large_image), "gta6_cover");
-    if (!strcmp(c.small_jason, "jason"))
-        set_str(c.small_jason, sizeof(c.small_jason), "jason_vc");
-    if (!strcmp(c.small_lucia, "lucia"))
-        set_str(c.small_lucia, sizeof(c.small_lucia), "lucia_vc");
     if (!c.large_text[0])
         set_str(c.large_text, sizeof(c.large_text), "Grand Theft Auto VI");
-    if (!strcmp(c.small_both, "both"))
-        set_str(c.small_both, sizeof(c.small_both), "both_vc");
+    // Existing V1.4 configs contain asset keys from the former shared
+    // application. Those keys do not exist under Discord's official
+    // game entry, so ignore only those known keys when the official
+    // entry is selected. A custom client_id keeps full asset control,
+    // and explicit external image URLs are preserved.
+    if (!c.client_id[0] || !strcmp(c.client_id, DEFAULT_CLIENT_ID)) {
+        if (!strcmp(c.large_image, "gta6") ||
+            !strcmp(c.large_image, "gta6_cover"))
+            c.large_image[0] = 0;
+        if (!strcmp(c.small_jason, "jason") ||
+            !strcmp(c.small_jason, "jason_vc"))
+            c.small_jason[0] = 0;
+        if (!strcmp(c.small_lucia, "lucia") ||
+            !strcmp(c.small_lucia, "lucia_vc"))
+            c.small_lucia[0] = 0;
+        if (!strcmp(c.small_both, "both") ||
+            !strcmp(c.small_both, "both_vc"))
+            c.small_both[0] = 0;
+        if (!strcmp(c.small_unknown, "both") ||
+            !strcmp(c.small_unknown, "both_vc"))
+            c.small_unknown[0] = 0;
+    }
     return c;
 }
 
@@ -912,8 +929,7 @@ static void build_test_activity(int step, long long start_sec, char *out, size_t
     else if (step == 3)
         snprintf(out, cap,
                  "{\"type\":0,\"details\":\"Test GTA VI\","
-                 "\"timestamps\":{\"start\":%lld},"
-                 "\"assets\":{\"large_image\":\"gta6_cover\",\"small_image\":\"jason_vc\"}}",
+                 "\"timestamps\":{\"start\":%lld}}",
                  start_sec);
     else {
         char roaming[512], mission_line[512], hover[256], hover_esc[512], assets[1024];
@@ -927,11 +943,8 @@ static void build_test_activity(int step, long long start_sec, char *out, size_t
         format_mission(L(), "What's in the Bag?", 2, mission_line, sizeof(mission_line));
         format_playing_as("Jason", hover, sizeof(hover));
         esc(hover, hover_esc, sizeof(hover_esc));
-        snprintf(assets, sizeof(assets),
-                 ",\"assets\":{\"large_image\":\"gta6_cover\","
-                 "\"large_text\":\"Grand Theft Auto VI\","
-                 "\"small_image\":\"jason_vc\",\"small_text\":\"%s\"}",
-                 hover_esc);
+        (void)hover_esc;
+        assets[0] = 0; // official game entry supplies artwork
         (void)roaming;
         build_activity(mission_line, "", start_sec, assets, out, cap);
     }
@@ -1009,7 +1022,7 @@ static void handle_discord_frame(unsigned opcode, const char *payload) {
             log_line(line);
             log_line("[Discord] Hints: unknown client_id or assets not yet propagated "
                      "on Discord's side (wait a few minutes after uploading the images), "
-                     "or an asset name different from jason_vc/lucia_vc/both_vc/gta6_cover in config.ini.");
+                     "or an asset name that does not belong to the selected application in config.ini.");
             g_activity_answered = 1;
             g_last_response_error = 1;
             g_response_count++;
@@ -1304,7 +1317,7 @@ static int run_test_discord(const char *client_id) {
     static const char *labels[4] = {
         "minimal activity (type + details only, no assets or timestamps)",
         "same activity + timestamps",
-        "same activity + gta6_cover/jason_vc assets",
+        "same activity with official game artwork",
         "current full payload (place details, timestamps, assets with text, instance)"
     };
     int results[4];
@@ -2881,7 +2894,7 @@ int main(int argc, char **argv) {
     int shared_app = cfg.client_id[0] == 0;
     const char *client_id = shared_app ? DEFAULT_CLIENT_ID : cfg.client_id;
     printf("Configuration ready: client_id %s (%s).\n", client_id,
-           shared_app ? "shared ViceCityRich application"
+           shared_app ? "official Discord game entry"
                       : "custom application from config.ini");
     if (argc >= 2 && !strcmp(argv[1], "--detect-game")) {
         char detected[1200];

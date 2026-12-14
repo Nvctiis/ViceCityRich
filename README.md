@@ -2,7 +2,7 @@
 
 Discord Rich Presence for **Grand Theft Auto VI** running under Vodka on Windows 10/11.
 
-Your Discord profile shows either where you are in Leonida or your current mission, along with whether you are playing as Jason or Lucia — in the language selected in-game.
+Your Discord profile shows either where you are in Leonida or your current mission, in the language selected in-game.
 
 > **Grand Theft Auto VI**
 > Wandering around Vice City, Tennis Courts
@@ -13,7 +13,7 @@ Your Discord profile shows either where you are in Leonida or your current missi
 
 ## Install
 
-1. Download the V1.4 release and extract it anywhere.
+1. Download the V1.5 release and extract it anywhere.
 2. Double-click `GTA6RichPresence.exe`.
 3. Open Discord, launch the game under Vodka, and play.
 
@@ -33,7 +33,7 @@ From V1.4, the first normal launch enables **Start with Windows** for your Windo
 - Compatible with VODKA 0.7.1 as reviewed below; keep ViceCityRich enabled on the launcher **Mods** page and avoid duplicate `RichPresence.asi`/`ViceHook.dll` copies in an optional extra mods folder (`LARP_MODS_DIR`), because VODKA searches that folder first and can skip duplicate names.
 - Updates are manual only: nothing is checked at startup and no telemetry is sent. Clicking **Check for updates** in the tray menu asks GitHub for the latest release; if a newer version exists, you confirm before anything is downloaded, the archive's SHA-256 is verified against the published `SHA256SUMS` (or the digest GitHub reports for the asset), the executable is replaced and the program restarts and reinstalls its plugin. `--update` does the same from a console.
 - Logs are saved in `Documents\ViceCityRich`.
-- Each Windows account gets its own configuration in `%LOCALAPPDATA%\GTA6RichPresence\config.ini`, created on first launch. No configuration is needed: the shared ViceCityRich Discord application and artwork are used by default, and you can set your own `client_id` and asset names there if you prefer. See `config.example.ini`.
+- Each Windows account gets its own configuration in `%LOCALAPPDATA%\GTA6RichPresence\config.ini`, created on first launch. No configuration is needed: Discord's official Grand Theft Auto VI game entry is used by default, including its cover art and Recent Activity history when Discord activity sharing is enabled, and you can set your own `client_id` and asset names there if you prefer. See `config.example.ini`.
 - Useful options: `--background` runs silently in the notification area (the sign-in entry uses it), `--detect-game` prints the detected game folder, `--game-path <path>` forces a folder, `--install` and `--uninstall` manage the plugin, `--update` checks for a newer release.
 
 ## Build
